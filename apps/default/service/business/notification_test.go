@@ -340,6 +340,24 @@ func (nts *NotificationTestSuite) Test_notificationBusiness_Search() {
 			search:     &commonv1.SearchRequest{Query: "", Extras: templateExtra},
 			wantErr:    false,
 		},
+		{
+			name:       "Search by message text",
+			leastCount: 1,
+			search:     &commonv1.SearchRequest{Query: "statuses"},
+			wantErr:    false,
+		},
+		{
+			name:       "Search by provider external id",
+			leastCount: 1,
+			search:     &commonv1.SearchRequest{Query: "ATXid_5f2c9e"},
+			wantErr:    false,
+		},
+		{
+			name:       "Search with no matching text",
+			leastCount: 0,
+			search:     &commonv1.SearchRequest{Query: "alien cryptic"},
+			wantErr:    false,
+		},
 	}
 
 	nts.WithTestDependancies(nts.T(), func(t *testing.T, dep *definition.DependencyOption) {
@@ -364,6 +382,7 @@ func (nts *NotificationTestSuite) Test_notificationBusiness_Search() {
 					LanguageID:       "9bsv0s23l8og00vgjqa0",
 					TemplateID:       "9bsv0s23l8og00vemail",
 					StatusID:         nStatus.GetID(),
+					ExternalID:       "ATXid_5f2c9e",
 				}
 				n.PartitionID = "test_partition-id"
 
@@ -398,6 +417,9 @@ func (nts *NotificationTestSuite) Test_notificationBusiness_Search() {
 				t.Logf("Received batch of %d notifications, total so far: %d", len(notifications), resultCount)
 
 				require.GreaterOrEqual(t, resultCount, tt.leastCount, "Search() expected at least %d results", tt.leastCount)
+				if tt.leastCount == 0 {
+					require.Zero(t, resultCount, "Search() expected no results")
+				}
 			})
 		}
 
@@ -563,136 +585,78 @@ func (nts *NotificationTestSuite) Test_notificationBusiness_StatusUpdate() {
 	})
 }
 
-// func (nts *NotificationTestSuite) Test_notificationBusiness_TemplateSearch() {
-//
-//	t := nts.T()
-//	ctx := nts.ctx
-//	service := nts.service
-//
-//	ctrl := gomock.NewController(t)
-//	defer ctrl.Finish()
-//
-//	type fields struct {
-//		ctxService *ctxSrv
-//
-//		profileCli  profilev1connect.ProfileServiceClient
-//		partitionCl tenancyv1connect.TenancyServiceClient
-//		resultCount int
-//	}
-//	type args struct {
-//		search *notificationv1.TemplateSearchRequest
-//	}
-//	testcases := []struct {
-//		name    string
-//		fields  fields
-//		args    args
-//		wantErr bool
-//	}{
-//
-//		{
-//			name: "Normal Search",
-//			fields: fields{
-//				ctxService:  &ctxSrv{ctx: ctx, srv: service},
-//				profileCli:  nts.getProfileCli(ctx),
-//				partitionCl: nts.getTenancyCli(ctx),
-//				resultCount: 1,
-//			},
-//			args: args{
-//				search: &notificationv1.TemplateSearchRequest{Query: "Normal Search"},
-//			},
-//			wantErr: false,
-//		},
-//		{
-//			name: "Non existent Search",
-//			fields: fields{
-//				ctxService:  &ctxSrv{ctx: ctx, srv: service},
-//				profileCli:  nts.getProfileCli(ctx),
-//				partitionCl: nts.getTenancyCli(ctx),
-//				resultCount: 0,
-//			},
-//			args: args{
-//				search: &notificationv1.TemplateSearchRequest{Query: "alien cryptic template"},
-//			},
-//			wantErr: false,
-//		},
-//		{
-//			name: "Empty Search",
-//			fields: fields{
-//				ctxService:  &ctxSrv{ctx: ctx, srv: service},
-//				profileCli:  nts.getProfileCli(ctx),
-//				partitionCl: nts.getTenancyCli(ctx),
-//				resultCount: 3,
-//			},
-//			args: args{
-//				search: &notificationv1.TemplateSearchRequest{
-//					Query: "",
-//					Page:  0,
-//					Count: 3,
-//				},
-//			},
-//			wantErr: false,
-//		},
-//	}
-//	for _, tt := range testcases {
-//		t.Run(tt.name, func(t *testing.T) {
-//
-//			nsSs := notificationv1.NewMockServerStream(ctrl)
-//			nsSs.EXPECT().Context().Return(ctx).AnyTimes()
-//			nsSs.EXPECT().Send(gomock.Any()).MinTimes(1).DoAndReturn(
-//				func(arg *notificationv1.TemplateSearchResponse) any {
-//
-//					if len(arg.Data) != tt.fields.resultCount {
-//						t.Errorf("TemplateSearch() expected result items %v don't match %v", tt.fields.resultCount, len(arg.Data))
-//					}
-//
-//					return nil
-//				},
-//			)
-//
-//			nb, err := business.NewNotificationBusiness(
-//				ctx,
-//				svc,
-//				profileCli,
-//				partitionCl)
-//			if err != nil {
-//				t.Errorf("TemplateSearch() error = %v, could not get notification business", err)
-//				return
-//			}
-//
-//			template := models.Template{
-//				Name: fmt.Sprintf("%s-test template", tt.name),
-//			}
-//			template.PartitionID = "test_partition-id"
-//
-//			templateRepository := repository.NewTemplateRepository(ctx, svc)
-//			err = templateRepository.Save(ctx, &template)
-//			if err != nil {
-//				t.Errorf("TemplateSearch() error = %v could not store a template", err)
-//				return
-//			}
-//
-//			templateData := models.TemplateData{
-//				TemplateID: template.GetID(),
-//				LanguageID: "9bsv0s23l8og00vgjqa0",
-//				Type:       models.RouteTypeSMSForm,
-//				Detail:     fmt.Sprintf("testing short message - %s", tt.name),
-//			}
-//
-//			templateDataRepository := repository.NewTemplateDataRepository(ctx, svc)
-//
-//			err = templateDataRepository.Save(ctx, &templateData)
-//			if err != nil {
-//				t.Errorf("TemplateSearch() error = %v could not store a template data", err)
-//				return
-//			}
-//
-//			if err = nb.TemplateSearch(tt.args.search, nsSs); (err != nil) != tt.wantErr {
-//				t.Errorf("TemplateSearch() error = %v, wantErr %v", err, tt.wantErr)
-//			}
-//
-//		})
-//	}
-// }
+// TemplateSearch with a text query runs a full-text match on templates.searchable.
+// The column used to be missing (SQLSTATE 42703), so every non-empty query failed.
+func (nts *NotificationTestSuite) Test_notificationBusiness_TemplateSearch() {
+
+	nts.WithTestDependancies(nts.T(), func(t *testing.T, dep *definition.DependencyOption) {
+
+		_, ctx, resources := nts.CreateService(t, dep)
+
+		seed := []struct {
+			name  string
+			extra map[string]any
+		}{
+			{name: "template.opportunities.matches.ready", extra: map[string]any{"owner": "opportunities"}},
+			{name: "template.opportunities.cv.stale_nudge", extra: map[string]any{"owner": "opportunities"}},
+			{name: "Welcome Email", extra: map[string]any{"description": "onboarding greeting"}},
+		}
+		for _, sd := range seed {
+			payload, err := structpb.NewStruct(map[string]any{"email": "Hello {{.name}}"})
+			require.NoError(t, err)
+			extra, err := structpb.NewStruct(sd.extra)
+			require.NoError(t, err)
+			_, err = resources.NotificationBusiness.TemplateSave(ctx, &notificationv1.TemplateSaveRequest{
+				Name: sd.name, LanguageCode: "en", Data: payload, Extra: extra,
+			})
+			require.NoError(t, err)
+		}
+
+		testcases := []struct {
+			name  string
+			query string
+			want  []string
+		}{
+			{name: "full dotted name", query: "template.opportunities.matches.ready",
+				want: []string{"template.opportunities.matches.ready"}},
+			{name: "one segment of a dotted name", query: "matches",
+				want: []string{"template.opportunities.matches.ready"}},
+			{name: "segment shared by two templates", query: "opportunities",
+				want: []string{"template.opportunities.matches.ready", "template.opportunities.cv.stale_nudge"}},
+			{name: "underscore segment", query: "nudge",
+				want: []string{"template.opportunities.cv.stale_nudge"}},
+			{name: "word of a plain name, case-insensitive", query: "welcome",
+				want: []string{"Welcome Email"}},
+			{name: "stemmed word", query: "emails", want: []string{"Welcome Email"}},
+			{name: "string value in extra", query: "onboarding", want: []string{"Welcome Email"}},
+			{name: "no match", query: "alien cryptic template", want: nil},
+			// Seeded by 20191224_initialization.sql before the column existed:
+			// proves the generated column backfills pre-existing rows.
+			{name: "row created before the migration", query: "verification",
+				want: []string{"template.profilev1.contact.verification"}},
+			{name: "empty query lists all", query: "", want: []string{
+				"template.profilev1.contact.verification",
+				"template.opportunities.matches.ready", "template.opportunities.cv.stale_nudge", "Welcome Email",
+			}},
+		}
+
+		for _, tt := range testcases {
+			t.Run(tt.name, func(t *testing.T) {
+				var names []string
+				err := resources.NotificationBusiness.TemplateSearch(ctx,
+					&notificationv1.TemplateSearchRequest{Query: tt.query, Count: 50},
+					func(_ context.Context, batch []*notificationv1.Template) error {
+						for _, tmpl := range batch {
+							names = append(names, tmpl.GetName())
+						}
+						return nil
+					})
+				require.NoError(t, err)
+				require.ElementsMatch(t, tt.want, names)
+			})
+		}
+	})
+}
 
 func (nts *NotificationTestSuite) Test_notificationBusiness_TemplateSave() {
 
