@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 
 	aconfig "github.com/antinvestor/service-notification/apps/default/config"
@@ -15,6 +16,7 @@ import (
 	internaltests "github.com/antinvestor/service-notification/pkg/tests"
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/config"
+	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/frametests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
@@ -83,6 +85,26 @@ func (bs *BaseTestSuite) CreateService(
 	t *testing.T,
 	depOpts *definition.DependencyOption,
 ) (*frame.Service, context.Context, *ServiceResources) {
+	svc, ctx, res, _ := bs.createService(t, depOpts, false)
+	return svc, ctx, res
+}
+
+// CreateRestrictedService is CreateService with the runtime connected as a role that is
+// neither superuser nor BYPASSRLS, as in the deployment, so row-level security applies.
+// The returned repository connects as the database owner and bypasses RLS, for seeding
+// rows in any partition.
+func (bs *BaseTestSuite) CreateRestrictedService(
+	t *testing.T,
+	depOpts *definition.DependencyOption,
+) (*frame.Service, context.Context, *ServiceResources, repository.NotificationRepository) {
+	return bs.createService(t, depOpts, true)
+}
+
+func (bs *BaseTestSuite) createService(
+	t *testing.T,
+	depOpts *definition.DependencyOption,
+	restricted bool,
+) (*frame.Service, context.Context, *ServiceResources, repository.NotificationRepository) {
 
 	ctx := t.Context()
 	cfg, err := config.FromEnv[aconfig.NotificationConfig]()
@@ -101,6 +123,12 @@ func (bs *BaseTestSuite) CreateService(
 	t.Cleanup(func() {
 		cleanup(ctx)
 	})
+
+	var ownerRepo repository.NotificationRepository
+	if restricted {
+		testDS, ownerRepo = bs.restrictedDS(t, testDS)
+		cfg.DatabaseMigrate = false
+	}
 
 	cfg.DatabasePrimaryURL = []string{testDS.String()}
 	cfg.DatabaseReplicaURL = []string{testDS.String()}
@@ -144,8 +172,10 @@ func (bs *BaseTestSuite) CreateService(
 	migrationPath := "../../migrations/0001"
 	t.Logf("Migration path: %s", migrationPath)
 
-	err = repository.Migrate(ctx, svc.DatastoreManager(), migrationPath)
-	require.NoError(t, err)
+	if !restricted {
+		err = repository.Migrate(ctx, svc.DatastoreManager(), migrationPath)
+		require.NoError(t, err)
+	}
 
 	err = svc.Run(ctx, "")
 	require.NoError(t, err)
@@ -179,7 +209,43 @@ func (bs *BaseTestSuite) CreateService(
 	// Note: We don't call svc.Run() in tests since it tries to initialise publishers and start the server
 	// Tests just need the service initialised with all dependencies
 
-	return svc, ctx, resources
+	return svc, ctx, resources, ownerRepo
+}
+
+// restrictedDS migrates the database as its owner, creates a login role without
+// superuser or BYPASSRLS rights on it and returns that role's DSN, plus an owner
+// repository for seeding.
+func (bs *BaseTestSuite) restrictedDS(t *testing.T, ownerDS data.DSN) (data.DSN, repository.NotificationRepository) {
+	ctx := t.Context()
+	cfg, err := config.FromEnv[aconfig.NotificationConfig]()
+	require.NoError(t, err)
+	cfg.DatabaseMigrate = true
+	cfg.RunServiceSecurely = false
+	cfg.ServerPort = ""
+	cfg.DatabasePrimaryURL = []string{ownerDS.String()}
+	cfg.DatabaseReplicaURL = []string{ownerDS.String()}
+
+	ctx, owner := frame.NewServiceWithContext(ctx, frame.WithConfig(&cfg), frame.WithDatastore(), frametests.WithNoopDriver())
+	owner.Init(ctx)
+	require.NoError(t, repository.Migrate(ctx, owner.DatastoreManager(), "../../migrations/0001"))
+	require.NoError(t, owner.Run(ctx, ""))
+
+	role := "app_" + strings.ToLower(util.RandomAlphaNumericString(10))
+	password := util.RandomAlphaNumericString(16)
+	ownerPool := owner.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
+	db := ownerPool.DB(ctx, false)
+	for _, stmt := range []string{
+		fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOBYPASSRLS", role, password),
+		fmt.Sprintf("GRANT USAGE ON SCHEMA public TO %s", role),
+		fmt.Sprintf("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %s", role),
+		fmt.Sprintf("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %s", role),
+	} {
+		require.NoError(t, db.Exec(stmt).Error, stmt)
+	}
+
+	roleDS, err := ownerDS.WithUserAndPassword(role, password)
+	require.NoError(t, err)
+	return roleDS, repository.NewNotificationRepository(ctx, ownerPool, owner.WorkManager())
 }
 
 // WithAuthClaims adds authentication claims to a context for testing.

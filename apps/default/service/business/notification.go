@@ -173,6 +173,11 @@ func (nb *notificationBusiness) Status(ctx context.Context, statusReq *commonv1.
 	logger := util.Log(ctx).WithField("notification_id", statusReq.GetId())
 	logger.Debug("handling status check request")
 
+	ctx, err := partitionScoped(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	n, err := nb.notificationRepo.GetByID(ctx, statusReq.GetId())
 	if err != nil {
 		logger.WithError(err).Warn("could not get by id")
@@ -233,6 +238,11 @@ func (nb *notificationBusiness) resolveNotification(ctx context.Context, id, ext
 }
 
 func (nb *notificationBusiness) Release(ctx context.Context, releaseReq *notificationv1.ReleaseRequest) (workerpool.JobResultPipe[*notificationv1.ReleaseResponse], error) {
+
+	ctx, scopeErr := partitionScoped(ctx)
+	if scopeErr != nil {
+		return nil, scopeErr
+	}
 
 	job := workerpool.NewJob(func(ctx context.Context, resultPipe workerpool.JobResultPipe[*notificationv1.ReleaseResponse]) error {
 
@@ -417,6 +427,11 @@ func (nb *notificationBusiness) Search(ctx context.Context, searchQuery *commonv
 	logger := util.Log(ctx)
 
 	logger.Debug("handling search request")
+
+	ctx, err := partitionScoped(ctx)
+	if err != nil {
+		return err
+	}
 
 	// Extract pagination from cursor
 	var searchOpts []data.SearchOption
