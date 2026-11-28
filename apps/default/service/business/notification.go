@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
@@ -53,6 +54,7 @@ func NewNotificationBusiness(_ context.Context,
 		templateDataRepo:       templateDataRepo,
 		routeRepo:              routeRepo,
 		sensitiveTemplates:     map[string]struct{}{},
+		priorityTemplates:      map[string]struct{}{},
 	}
 	for _, opt := range opts {
 		opt(nb)
@@ -63,9 +65,22 @@ func NewNotificationBusiness(_ context.Context,
 // Option configures the notification business.
 type Option func(*notificationBusiness)
 
+// WithPriorityTemplates names the templates whose sends are latency critical. Their
+// processing runs on the priority lane (events.WithPriorityLane).
+func WithPriorityTemplates(names ...string) Option {
+	return func(nb *notificationBusiness) {
+		for _, name := range names {
+			if name = strings.TrimSpace(name); name != "" {
+				nb.priorityTemplates[name] = struct{}{}
+			}
+		}
+	}
+}
+
 type notificationBusiness struct {
 	staff                  staffChecker
 	sensitiveTemplates     map[string]struct{}
+	priorityTemplates      map[string]struct{}
 	eventsMan              fevents.Manager
 	workMan                workerpool.Manager
 	profileCli             profilev1connect.ProfileServiceClient
@@ -112,29 +127,18 @@ func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificat
 
 	n.TemplateID = templateID
 
-	nStatus := models.NotificationStatus{
-		NotificationID: n.GetID(),
-		State:          int32(commonv1.STATE_CREATED.Number()),
-		Status:         int32(commonv1.STATUS_QUEUED.Number()),
+	if _, ok := nb.priorityTemplates[message.GetTemplate()]; ok {
+		ctx = events.WithPriorityLane(ctx)
 	}
 
-	nStatus.GenID(ctx)
-
-	// Queue out message for further processing
+	// The save handler writes the notification together with its initial status.
 	err = nb.eventsMan.Emit(ctx, events.NotificationSaveEvent, n)
 	if err != nil {
 		logger.WithError(err).Warn("could not emit event save")
 		return nil, err
 	}
 
-	// Queue out notification status for further processing
-	err = nb.eventsMan.Emit(ctx, events.NotificationStatusSaveEvent, nStatus)
-	if err != nil {
-		logger.WithError(err).Warn("could not save status")
-		return nil, err
-	}
-
-	return nStatus.ToAPI(), nil
+	return models.NewInitialStatus(n).ToAPI(), nil
 }
 
 func (nb *notificationBusiness) QueueIn(ctx context.Context, message *notificationv1.Notification) (*commonv1.StatusResponse, error) {
@@ -156,28 +160,14 @@ func (nb *notificationBusiness) QueueIn(ctx context.Context, message *notificati
 
 	n.LanguageID = language.GetID()
 
-	nStatus := models.NotificationStatus{
-		NotificationID: n.GetID(),
-		State:          int32(commonv1.STATE_CREATED.Number()),
-		Status:         int32(commonv1.STATUS_UNKNOWN.Number()),
-	}
-	nStatus.GenID(ctx)
-
-	// Queue in message for further processing
+	// The save handler writes the notification together with its initial status.
 	err = nb.eventsMan.Emit(ctx, events.NotificationSaveEvent, n)
 	if err != nil {
 		logger.WithError(err).Warn("could not emit notification")
 		return nil, err
 	}
 
-	// Queue out notification status for further processing
-	err = nb.eventsMan.Emit(ctx, events.NotificationStatusSaveEvent, nStatus)
-	if err != nil {
-		logger.WithError(err).Warn("could not emit notification status")
-		return nil, err
-	}
-
-	return nStatus.ToAPI(), nil
+	return models.NewInitialStatus(n).ToAPI(), nil
 }
 
 func (nb *notificationBusiness) Status(ctx context.Context, statusReq *commonv1.StatusRequest) (*commonv1.StatusResponse, error) {

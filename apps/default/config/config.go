@@ -18,4 +18,12 @@ type NotificationConfig struct {
 	// SensitiveTemplates are template names whose content (one-time codes) is returned
 	// only to the recipient and to internal services.
 	SensitiveTemplates []string `envDefault:"template.profilev1.contact.verification" env:"SENSITIVE_TEMPLATES" envSeparator:","`
+
+	// EventsPriorityQueueURL is the queue of the priority lane: sends using a template in
+	// PriorityTemplates are processed from it, by their own consumer, instead of behind the
+	// bulk backlog on EVENTS_QUEUE_URL. Empty keeps every send on EVENTS_QUEUE_URL.
+	EventsPriorityQueueURL string `envDefault:"" env:"EVENTS_PRIORITY_QUEUE_URL"`
+	// PriorityTemplates are the template names whose sends are latency critical (one-time
+	// codes, contact verification).
+	PriorityTemplates []string `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
 }

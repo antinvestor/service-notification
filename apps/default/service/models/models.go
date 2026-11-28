@@ -270,6 +270,64 @@ type NotificationStatus struct {
 	Status      int32
 }
 
+// InitialStatusID is the id of a notification's first status, derived from the
+// notification id so a redelivered save finds the status it already wrote.
+func InitialStatusID(notificationID string) string {
+	return utility.DeterministicID("st", notificationID)
+}
+
+// NewInitialStatus is the status a notification is created with: queued for an outbound
+// send, unknown for an inbound message.
+func NewInitialStatus(n *Notification) *NotificationStatus {
+	status := commonv1.STATUS_UNKNOWN
+	if n.OutBound {
+		status = commonv1.STATUS_QUEUED
+	}
+	st := &NotificationStatus{
+		NotificationID: n.GetID(),
+		TransientID:    n.TransientID,
+		State:          int32(commonv1.STATE_CREATED),
+		Status:         int32(status),
+		Extra:          data.JSONMap{},
+	}
+	st.ID = InitialStatusID(n.GetID())
+	st.TenantID = n.TenantID
+	st.PartitionID = n.PartitionID
+	st.AccessID = n.AccessID
+	return st
+}
+
+// statusProgress orders statuses along a notification's lifecycle.
+var statusProgress = map[commonv1.STATUS]int{
+	commonv1.STATUS_UNKNOWN:    0,
+	commonv1.STATUS_QUEUED:     1,
+	commonv1.STATUS_IN_PROCESS: 2,
+}
+
+func (model *NotificationStatus) isFinal() bool {
+	s := commonv1.STATUS(model.Status)
+	return s == commonv1.STATUS_SUCCESSFUL || s == commonv1.STATUS_FAILED
+}
+
+// Supersedes reports whether model may replace current as a notification's status. Status
+// events are redelivered and processed concurrently, so they arrive in any order; the
+// notification must keep the furthest status reached. A final status (successful or
+// failed) always applies, since delivery reports can overturn each other; nothing else
+// replaces a final status; otherwise the status, then the state, must not move backwards.
+func (model *NotificationStatus) Supersedes(current *NotificationStatus) bool {
+	if current == nil || current.GetID() == model.GetID() || model.isFinal() {
+		return true
+	}
+	if current.isFinal() {
+		return false
+	}
+	next, cur := statusProgress[commonv1.STATUS(model.Status)], statusProgress[commonv1.STATUS(current.Status)]
+	if next != cur {
+		return next > cur
+	}
+	return model.State >= current.State
+}
+
 func (model *NotificationStatus) ToAPI() *commonv1.StatusResponse {
 
 	if model == nil {

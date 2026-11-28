@@ -83,8 +83,13 @@ func main() {
 
 	sm := svc.SecurityManager()
 	workMan := svc.WorkManager()
-	evtsMan := svc.EventsManager()
 	qMan := svc.QueueManager()
+	// Latency-critical sends (PRIORITY_TEMPLATES) get a queue and consumer of their own.
+	lanes := events2.NewLaneManager(svc.EventsManager(), qMan, cfg.EventsPriorityQueueURL)
+	if !lanes.PriorityEnabled() {
+		log.Warn("EVENTS_PRIORITY_QUEUE_URL is not set: priority sends share the events queue with bulk sends")
+	}
+	evtsMan := lanes
 
 	// Setup clients (runtime only)
 	profileCli, err := setupProfileClient(ctx, cfg)
@@ -114,23 +119,24 @@ func main() {
 	notificationBusiness := business.NewNotificationBusiness(ctx, workMan, evtsMan, profileCli, tenancyCli,
 		notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo,
 		business.WithStaffChecker(authz.NewStaffChecker(sm.GetAuthorizer(ctx))),
-		business.WithSensitiveTemplates(cfg.SensitiveTemplates...))
+		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
+		business.WithPriorityTemplates(cfg.PriorityTemplates...))
 
 	// Setup Connect server
 	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness)
 
 	// Runtime only — permission manifests publish on the setup Job path above.
-	serviceOptions := []frame.Option{
+	serviceOptions := append(lanes.Options(),
 		frame.WithHTTPHandler(connectHandler),
 		frame.WithRegisterEvents(
-			events2.NewNotificationSave(ctx, evtsMan, notificationRepo),
+			events2.NewNotificationSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 			events2.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 			events2.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli),
 			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
 			events2.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli,
 				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)),
-	}
+	)
 
 	svc.Init(ctx, serviceOptions...)
 

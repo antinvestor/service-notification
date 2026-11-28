@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
@@ -71,24 +72,8 @@ func (e *NotificationStatusSave) Execute(ctx context.Context, payload any) error
 		}
 	}
 
-	n, err := e.NotificationRepo.GetByID(ctx, nStatus.NotificationID)
+	n, err := e.applyStatus(ctx, logger, nStatus)
 	if err != nil {
-		logger.WithError(err).Error("could not get notification from db")
-		return err
-	}
-
-	n.StatusID = nStatus.ID
-	n.State = nStatus.State
-	if n.TransientID == "" {
-		n.TransientID = nStatus.TransientID
-	}
-	if nStatus.ExternalID != "" {
-		n.ExternalID = nStatus.ExternalID
-	}
-
-	_, err = e.NotificationRepo.Update(ctx, n, "status_id", "state", "transient_id", "external_id")
-	if err != nil {
-		logger.WithError(err).Error("could not save notification update to db")
 		return err
 	}
 
@@ -105,6 +90,82 @@ func (e *NotificationStatusSave) Execute(ctx context.Context, payload any) error
 
 	logger.Debug("event handler completed successfully")
 	return nil
+}
+
+// maxStatusApplyAttempts bounds the retries when concurrent status events race to update
+// the same notification; past it the event is redelivered.
+const maxStatusApplyAttempts = 10
+
+// applyStatus moves the notification to nStatus unless the notification already holds a
+// status further along (see NotificationStatus.Supersedes). The update is conditional on
+// the notification's version, so a concurrent status event is re-evaluated, not
+// overwritten. A status that does not apply is still kept as history, and still records
+// a provider id the notification lacks, because delivery reports are matched by it.
+func (e *NotificationStatusSave) applyStatus(ctx context.Context, logger *util.LogEntry, nStatus *models.NotificationStatus) (*models.Notification, error) {
+	for range maxStatusApplyAttempts {
+		n, err := e.NotificationRepo.GetByID(ctx, nStatus.NotificationID)
+		if err != nil {
+			logger.WithError(err).Error("could not get notification from db")
+			return nil, err
+		}
+
+		current, err := e.currentStatus(ctx, n)
+		if err != nil {
+			logger.WithError(err).Error("could not get current notification status")
+			return nil, err
+		}
+
+		var columns []string
+		applies := nStatus.Supersedes(current)
+		if applies {
+			n.StatusID = nStatus.ID
+			n.State = nStatus.State
+			columns = append(columns, "status_id", "state")
+		} else {
+			logger.WithFields(map[string]any{
+				"current_status_id": n.StatusID,
+				"status_id":         nStatus.ID,
+			}).Debug("status is behind the notification's current status, keeping it as history only")
+		}
+		if n.TransientID == "" && nStatus.TransientID != "" {
+			n.TransientID = nStatus.TransientID
+			columns = append(columns, "transient_id")
+		}
+		if nStatus.ExternalID != "" && nStatus.ExternalID != n.ExternalID && (applies || n.ExternalID == "") {
+			n.ExternalID = nStatus.ExternalID
+			columns = append(columns, "external_id")
+		}
+		if len(columns) == 0 {
+			return n, nil
+		}
+
+		// version is selected so the hook's increment is written: concurrent appliers of
+		// the same version then conflict instead of both succeeding.
+		updated, err := e.NotificationRepo.Update(ctx, n, append(columns, "version", "modified_at")...)
+		if err != nil {
+			logger.WithError(err).Error("could not save notification update to db")
+			return nil, err
+		}
+		if updated > 0 {
+			return n, nil
+		}
+		logger.Debug("notification changed concurrently, re-evaluating status")
+	}
+	return nil, fmt.Errorf("notification %s kept changing while applying status %s", nStatus.NotificationID, nStatus.ID)
+}
+
+func (e *NotificationStatusSave) currentStatus(ctx context.Context, n *models.Notification) (*models.NotificationStatus, error) {
+	if n.StatusID == "" {
+		return nil, nil
+	}
+	current, err := e.notificationStatusRepo.GetByID(ctx, n.StatusID)
+	if err != nil {
+		if data.ErrorIsNoRows(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return current, nil
 }
 
 // scheduleFallback retries a failed outbound notification once on the channel the

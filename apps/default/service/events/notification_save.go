@@ -16,15 +16,18 @@ import (
 const NotificationSaveEvent = "notification.save"
 
 type NotificationSave struct {
-	eventMan         events.Manager
-	notificationRepo repository.NotificationRepository
+	eventMan               events.Manager
+	notificationRepo       repository.NotificationRepository
+	notificationStatusRepo repository.NotificationStatusRepository
 }
 
 // NewNotificationSave creates a new NotificationSave event handler
-func NewNotificationSave(_ context.Context, eventMan events.Manager, notificationRepo repository.NotificationRepository) *NotificationSave {
+func NewNotificationSave(_ context.Context, eventMan events.Manager, notificationRepo repository.NotificationRepository,
+	notificationStatusRepo repository.NotificationStatusRepository) *NotificationSave {
 	return &NotificationSave{
-		eventMan:         eventMan,
-		notificationRepo: notificationRepo,
+		eventMan:               eventMan,
+		notificationRepo:       notificationRepo,
+		notificationStatusRepo: notificationStatusRepo,
 	}
 }
 
@@ -56,14 +59,43 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 	defer logger.Release()
 	logger.Debug("event handler started")
 
-	err := e.notificationRepo.Create(ctx, notification)
+	// The initial status is written before the notification so that routing, which starts
+	// once the notification exists, always finds a status to build on.
+	initial := models.NewInitialStatus(notification)
+	err := e.notificationStatusRepo.Create(ctx, initial)
+	switch {
+	case err == nil:
+		recordStatusMetrics(ctx, notification, initial)
+	case !data.ErrorIsDuplicateKey(err):
+		logger.WithError(err).Error("could not save initial status to db")
+		return err
+	}
+
+	if notification.StatusID == "" {
+		notification.StatusID = initial.GetID()
+		notification.State = initial.State
+	}
+
+	err = e.notificationRepo.Create(ctx, notification)
 	if err != nil {
-		if data.ErrorIsDuplicateKey(err) {
-			logger.Debug("notification already exists, skipping duplicate")
+		if !data.ErrorIsDuplicateKey(err) {
+			logger.WithError(err).Error("could not save to db")
+			return err
+		}
+
+		// Redelivery. The first attempt may have saved the notification and then failed to
+		// emit the next step; resume unless the notification has already moved on.
+		stored, getErr := e.notificationRepo.GetByID(ctx, notification.GetID())
+		if getErr != nil {
+			logger.WithError(getErr).Error("could not load existing notification")
+			return getErr
+		}
+		if commonv1.STATE(stored.State) != commonv1.STATE_CREATED {
+			logger.Debug("notification already exists and has progressed, skipping duplicate")
 			return nil
 		}
-		logger.WithError(err).Error("could not save to db")
-		return err
+		logger.Debug("notification already exists but has not progressed, resuming")
+		notification = stored
 	}
 
 	if !notification.OutBound {
