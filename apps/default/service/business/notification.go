@@ -2,7 +2,6 @@ package business
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"time"
 
@@ -434,36 +433,15 @@ func (nb *notificationBusiness) Search(ctx context.Context, searchQuery *commonv
 		searchOpts = append(searchOpts, data.WithSearchOffset(offset), data.WithSearchLimit(int(cursor.GetLimit())))
 	}
 
-	andQueryVal := map[string]any{}
-
-	for k, v := range searchQuery.GetExtras().AsMap() {
-		andQueryVal[fmt.Sprintf("%s = ?", k)] = v
+	andFilters, orFilters, err := notificationSearchFilters(searchQuery)
+	if err != nil {
+		return err
 	}
-
-	if searchQuery.GetIdQuery() != "" {
-		andQueryVal["id = ?"] = searchQuery.GetIdQuery()
+	if len(andFilters) > 0 {
+		searchOpts = append(searchOpts, data.WithSearchFiltersAndByValue(andFilters))
 	}
-
-	if len(andQueryVal) > 0 {
-		searchOpts = append(
-			searchOpts,
-			data.WithSearchFiltersAndByValue(andQueryVal))
-	}
-
-	if searchQuery.GetQuery() != "" {
-		searchOpts = append(
-			searchOpts,
-			data.WithSearchFiltersOrByValue(
-				map[string]any{"searchable @@ websearch_to_tsquery( 'english', ?) ": searchQuery.GetQuery()},
-			),
-		)
-
-		for _, filter := range searchQuery.GetProperties() {
-			searchOpts = append(
-				searchOpts,
-				data.WithSearchFiltersOrByValue(map[string]any{fmt.Sprintf(" %s = ?", filter): searchQuery.GetQuery()}),
-			)
-		}
+	if len(orFilters) > 0 {
+		searchOpts = append(searchOpts, data.WithSearchFiltersOrByValue(orFilters))
 	}
 
 	query := data.NewSearchQuery(searchOpts...)
