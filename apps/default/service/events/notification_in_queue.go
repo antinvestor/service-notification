@@ -9,7 +9,6 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/antinvestor/service-notification/pkg/constants"
-	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/frame/v3/queue"
@@ -107,66 +106,9 @@ func (e *NotificationInQueue) Execute(ctx context.Context, payload any) error {
 	}
 
 	// Queue a message for further processing by peripheral services
-	err = e.qMan.Publish(ctx, n.RouteID, binaryProto, metadata)
+	err = publishToRoute(ctx, e.qMan, e.routeRepo, n.RouteID, binaryProto, metadata)
 	if err != nil {
-
-		logger.WithError(err).Error("could not publish to internal queue")
-
-		if !frame.ErrorIsNotFound(err) || n.RouteID == "" {
-
-			// Other publish error, not recoverable
-			nStatus := models.NotificationStatus{
-				NotificationID: n.GetID(),
-				State:          int32(commonv1.STATE_INACTIVE),
-				Status:         int32(commonv1.STATUS_FAILED),
-				Extra: data.JSONMap{
-					"error": err.Error(),
-					"step":  "publish_to_queue",
-				},
-			}
-			nStatus.GenID(ctx)
-			_ = e.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
-			return nil
-		}
-
-		// Route publisher reference doesn't exist, try to load and register it
-		route, loadErr := loadRoute(ctx, e.qMan, e.routeRepo, n.RouteID)
-		if loadErr != nil {
-			logger.WithError(loadErr).Error("could not load route")
-			nStatus := models.NotificationStatus{
-				NotificationID: n.GetID(),
-				State:          int32(commonv1.STATE_INACTIVE),
-				Status:         int32(commonv1.STATUS_FAILED),
-				Extra: data.JSONMap{
-					"error": loadErr.Error(),
-					"step":  "load_route",
-				},
-			}
-			nStatus.GenID(ctx)
-			_ = e.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
-			return loadErr
-		}
-		logger.
-			WithFields(map[string]any{"route_id": route.ID, "route_uri": route.Uri}).
-			Debug("successfully loaded a route to use")
-
-		// Retry publish after loading the route
-		err = e.qMan.Publish(ctx, n.RouteID, binaryProto, metadata)
-		if err != nil {
-			logger.WithError(err).Error("could not publish to internal queue after route load")
-			nStatus := models.NotificationStatus{
-				NotificationID: n.GetID(),
-				State:          int32(commonv1.STATE_INACTIVE),
-				Status:         int32(commonv1.STATUS_FAILED),
-				Extra: data.JSONMap{
-					"error": err.Error(),
-					"step":  "publish_to_queue_retry",
-				},
-			}
-			nStatus.GenID(ctx)
-			_ = e.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
-			return nil
-		}
+		return routeFailure(ctx, logger, e.eventMan, n, err)
 	}
 
 	nStatus := models.NotificationStatus{
