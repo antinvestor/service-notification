@@ -3,7 +3,6 @@ package events
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
@@ -145,24 +144,4 @@ func (e *NotificationInRoute) Execute(ctx context.Context, payload any) error {
 
 	logger.Debug("event handler completed successfully")
 	return nil
-}
-
-func loadRoute(ctx context.Context, qMan queue.Manager, routeRepository repository.RouteRepository, routeId string) (*models.Route, error) {
-
-	if routeId == "" {
-		return nil, fmt.Errorf("no route id provided")
-	}
-
-	route, err := routeRepository.GetByID(ctx, routeId)
-	if err != nil {
-		return nil, err
-	}
-
-	err = qMan.AddPublisher(ctx, route.ID, route.Uri)
-	if err != nil {
-		return route, err
-	}
-
-	return route, nil
-
 }

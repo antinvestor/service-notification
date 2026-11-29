@@ -23,7 +23,6 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/config"
-	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/frame/v3/security/authorizer"
 	connectInterceptors "github.com/pitabwire/frame/v3/security/interceptors/connect"
@@ -83,7 +82,6 @@ func main() {
 	}
 
 	sm := svc.SecurityManager()
-	dbManager := svc.DatastoreManager()
 	workMan := svc.WorkManager()
 	evtsMan := svc.EventsManager()
 	qMan := svc.QueueManager()
@@ -99,10 +97,9 @@ func main() {
 		log.WithError(err).Fatal("main -- Could not setup partition client")
 	}
 
-	// Get database pool
-	dbPool := dbManager.GetPool(ctx, datastore.DefaultPoolName)
-	if dbPool == nil {
-		log.Fatal("Database pool is nil - check DATABASE_PRIMARY_URL environment variable")
+	dbPool, err := requireDatastore(ctx, svc)
+	if err != nil {
+		log.WithError(err).Fatal("could not start without a database")
 	}
 
 	// Initialise repositories
