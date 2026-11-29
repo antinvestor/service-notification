@@ -9,9 +9,11 @@ import (
 	"github.com/pitabwire/frame/v3/security"
 )
 
-// staffChecker reports whether the caller holds a staff role (authz.StaffChecker).
+// staffChecker reports whether the caller holds a staff role, or the service role, in
+// its partition (authz.StaffChecker).
 type staffChecker interface {
 	IsStaff(ctx context.Context) (bool, error)
+	IsService(ctx context.Context) (bool, error)
 }
 
 // WithStaffChecker sets how staff are told apart from members. Without one, every

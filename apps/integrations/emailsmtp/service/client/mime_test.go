@@ -167,17 +167,34 @@ func TestBuildMessageAttachmentsAndInline(t *testing.T) {
 	require.Nil(t, findPart(parts, "text/calendar", ""), "no calendar alternative without a calendar")
 }
 
-func TestBuildMessageCalendarWithoutMethodIsOnlyAttached(t *testing.T) {
-	ics := strings.Replace(atsICS, "METHOD:REQUEST\r\n", "", 1)
+func TestBuildMessagePublishedCalendar(t *testing.T) {
+	ics := strings.Replace(atsICS, "METHOD:REQUEST", "METHOD:PUBLISH", 1)
 	raw := renderMessage(t, outboundEmail{
 		messageID: "n1", from: "support@stawi.org", to: "jane@example.com", subject: "s", text: "t",
-		attachments: []attachment.Attachment{{Filename: "event.ics", ContentType: "text/calendar", Data: []byte(ics)}},
+		attachments: []attachment.Attachment{{Filename: "event.ics", ContentType: "text/calendar; method=PUBLISH", Data: []byte(ics)}},
 	})
 	_, parts := parseMessage(t, raw)
-	require.Nil(t, findPart(parts, "text/calendar", ""))
-	att := findPart(parts, "text/calendar", "attachment")
-	require.NotNil(t, att)
-	require.Equal(t, "event.ics", att.filename)
+	cal := findPart(parts, "text/calendar", "")
+	require.NotNil(t, cal)
+	require.Equal(t, "PUBLISH", cal.params["method"])
+	require.NotNil(t, findPart(parts, "application/ics", "attachment"))
+}
+
+// The calendar alternative names its charset once: go-mail adds it to every part.
+func TestBuildMessageCalendarCharsetOnce(t *testing.T) {
+	raw := renderMessage(t, outboundEmail{
+		messageID: "n1", from: "support@stawi.org", to: "jane@example.com", subject: "s", text: "t",
+		attachments: []attachment.Attachment{{Filename: "invite.ics", ContentType: "text/calendar; method=REQUEST", Data: []byte(atsICS)}},
+	})
+	require.Contains(t, raw, "Content-Type: text/calendar; method=REQUEST; charset=UTF-8\r\n")
+	require.Equal(t, 1, strings.Count(strings.ToLower(raw), "text/calendar"))
+}
+
+func TestBuildMessageRejectsBadAddresses(t *testing.T) {
+	_, err := buildMessage(outboundEmail{from: "not an address", to: "jane@example.com", text: "t"})
+	require.ErrorContains(t, err, "sender")
+	_, err = buildMessage(outboundEmail{from: "support@stawi.org", to: "not an address", text: "t"})
+	require.ErrorContains(t, err, "recipient")
 }
 
 func TestBuildMessageWithoutAttachmentsUnchanged(t *testing.T) {
@@ -195,11 +212,12 @@ func notificationWithPayload(t *testing.T, payload map[string]any) *notification
 	t.Helper()
 	p, err := structpb.NewStruct(payload)
 	require.NoError(t, err)
-	extras, err := structpb.NewStruct(map[string]any{"subject": "Interview: Go Engineer", "html": "<p>Booked</p>", "text": "Booked"})
+	extras, err := structpb.NewStruct(map[string]any{"subject": "Interview: Go Engineer", "html": "<p>Booked</p>", "text": "Booked",
+		attachment.ExtraKeyTrusted: "true"})
 	require.NoError(t, err)
 	return &notificationv1.Notification{
 		Id:        "n-ics",
-		Source:    &commonv1.ContactLink{Detail: "support@stawi.org"},
+		Source:    &commonv1.ContactLink{Detail: "support@stawi.org", ProfileName: "Stawi"},
 		Recipient: &commonv1.ContactLink{Detail: "jane@example.com", ProfileName: "Jane Doe"},
 		Payload:   p,
 		Extras:    extras,
@@ -207,32 +225,43 @@ func notificationWithPayload(t *testing.T, payload map[string]any) *notification
 }
 
 func TestAttachmentsForNotification(t *testing.T) {
+	sender := &commonv1.ContactLink{Detail: "support@stawi.org", ProfileName: "Stawi"}
 	recipient := &commonv1.ContactLink{Detail: "jane@example.com", ProfileName: "Jane Doe"}
 
-	t.Run("ics payload becomes an invite with the recipient as attendee", func(t *testing.T) {
+	t.Run("ics payload becomes an invite from the sender to the recipient", func(t *testing.T) {
 		n := notificationWithPayload(t, map[string]any{"ics": atsICS, "job_title": "Go Engineer"})
-		got := attachmentsFor(t.Context(), n, recipient)
+		got := attachmentsFor(t.Context(), n, sender, recipient)
 		require.Len(t, got, 1)
 		require.Equal(t, "invite.ics", got[0].Filename)
 		require.Equal(t, "text/calendar; method=REQUEST", got[0].ContentType)
-		require.Contains(t, strings.ReplaceAll(string(got[0].Data), "\r\n ", ""),
-			`ATTENDEE;CN="Jane Doe";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com`)
+		ics := strings.ReplaceAll(string(got[0].Data), "\r\n ", "")
+		require.Contains(t, ics, `ATTENDEE;CN="Jane Doe";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com`)
+		require.Contains(t, ics, "\r\nORGANIZER;CN=\"Stawi\":mailto:support@stawi.org\r\n")
+		require.NotContains(t, ics, "noreply@stawi.local")
+	})
+	t.Run("ics from a caller the notification service did not trust is ignored", func(t *testing.T) {
+		n := notificationWithPayload(t, map[string]any{"ics": atsICS})
+		delete(n.Extras.Fields, attachment.ExtraKeyTrusted)
+		require.Empty(t, attachmentsFor(t.Context(), n, sender, recipient))
+		n.Extras.Fields[attachment.ExtraKeyTrusted] = structpb.NewStringValue("false")
+		require.Empty(t, attachmentsFor(t.Context(), n, sender, recipient))
 	})
 	t.Run("no ics, no attachments", func(t *testing.T) {
-		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"job_title": "x"}), recipient)
+		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"job_title": "x"}), sender, recipient)
 		require.Empty(t, got)
 	})
 	t.Run("an unusable ics is dropped, the email still goes out", func(t *testing.T) {
 		huge := atsICS + strings.Repeat("X", attachment.DefaultLimits.MaxBytes)
-		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"ics": huge}), recipient)
+		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"ics": huge}), sender, recipient)
 		require.Empty(t, got)
 	})
-	t.Run("an unknown method is not sent as an invite", func(t *testing.T) {
-		ics := strings.Replace(atsICS, "METHOD:REQUEST", "METHOD:X-PROPOSE", 1)
-		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"ics": ics}), recipient)
-		require.Len(t, got, 1)
-		require.Equal(t, "text/calendar", got[0].ContentType)
-		require.Equal(t, ics, string(got[0].Data))
+	t.Run("a cancel is not sent", func(t *testing.T) {
+		ics := strings.Replace(atsICS, "METHOD:REQUEST", "METHOD:CANCEL", 1)
+		require.Empty(t, attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"ics": ics}), sender, recipient))
+	})
+	t.Run("without a usable sender address the calendar is not sent", func(t *testing.T) {
+		n := notificationWithPayload(t, map[string]any{"ics": atsICS})
+		require.Empty(t, attachmentsFor(t.Context(), n, &commonv1.ContactLink{Detail: "Support <support@stawi.org>"}, recipient))
 	})
 }
 
@@ -262,7 +291,8 @@ func TestSendRetryCarriesCompleteAttachments(t *testing.T) {
 	att := findPart(parts, "application/ics", "attachment")
 	require.NotNil(t, att)
 	require.Contains(t, att.body, "END:VCALENDAR")
-	require.Equal(t, atsICS, strings.Replace(strings.ReplaceAll(att.body, "\r\n ", ""),
+	want := strings.Replace(atsICS, "ORGANIZER:mailto:noreply@stawi.local", "ORGANIZER;CN=\"Stawi\":mailto:support@stawi.org", 1)
+	require.Equal(t, want, strings.Replace(strings.ReplaceAll(att.body, "\r\n ", ""),
 		"ATTENDEE;CN=\"Jane Doe\";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com\r\n", "", 1))
 }
 
@@ -275,28 +305,39 @@ func TestSendClassifiesSMTPRejections(t *testing.T) {
 		{"550 5.1.1 mailbox unavailable", true},
 		{"553 5.1.3 mailbox name not allowed", true},
 		{"554 5.7.1 rejected", true},
+		{"556 5.1.10 domain does not accept mail", true},
+		{"552 5.2.2 mailbox full", false},
 		{"451 4.3.0 try again later", false},
-		{"535 5.7.8 authentication credentials invalid", false},
+		{"452 4.3.1 insufficient system storage", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.reply, func(t *testing.T) {
 			srv, cl := newSMTPClient(t)
-			srv.ReplyToData(tc.reply, tc.reply)
+			// One rejection: a resend would be accepted and stored.
+			srv.ReplyToData(tc.reply)
 
 			err := cl.Send(t.Context(), map[string]string{constants.PartitionIDHeaderName: "p1"},
 				notificationWithPayload(t, map[string]any{"ics": atsICS}))
-			require.Error(t, err)
-			var appErr *apperrors.Error
+			_, messages := srv.Snapshot()
 			if tc.permanent {
+				require.Error(t, err)
+				var appErr *apperrors.Error
 				require.ErrorAs(t, err, &appErr)
 				require.False(t, appErr.IsRetriable())
+				require.Contains(t, err.Error(), tc.reply[:3])
+				require.Empty(t, messages, "a permanent rejection is not resent")
 				return
 			}
-			if errors.As(err, &appErr) {
-				require.True(t, appErr.IsRetriable())
-			}
+			require.NoError(t, err, "a temporary rejection is resent on a new connection")
+			require.Len(t, messages, 1)
 		})
 	}
+}
+
+func TestClassifySendError(t *testing.T) {
+	require.NoError(t, classifySendError(nil))
+	plain := errors.New("connection reset")
+	require.Equal(t, plain, classifySendError(plain))
 }
 
 // TestSendDeliversInviteOverSMTP sends through a real SMTP conversation and checks the

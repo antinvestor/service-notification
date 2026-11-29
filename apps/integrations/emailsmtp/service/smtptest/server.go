@@ -143,6 +143,7 @@ func (s *Server) serve(raw net.Conn) {
 			if isTLS {
 				w("250-AUTH PLAIN")
 			}
+			w("250-ENHANCEDSTATUSCODES")
 			w("250 8BITMIME")
 		case cmd == "STARTTLS":
 			if s.implicit || isTLS {

@@ -60,7 +60,7 @@ var DefaultLimits = Limits{
 // allowedParams lists, per media type, the parameters kept on the canonical content
 // type. Media types missing here are not accepted.
 var allowedParams = map[string][]string{
-	mediaTypeCal:      {"method", "charset"},
+	mediaTypeCal:      {"method"}, // iCalendar is always UTF-8 (RFC 5545 3.1.4)
 	mediaTypeICS:      nil,
 	"text/plain":      {"charset"},
 	"text/csv":        {"charset"},
@@ -70,10 +70,10 @@ var allowedParams = map[string][]string{
 	"image/gif":       nil,
 }
 
-var calendarMethods = map[string]bool{
-	"PUBLISH": true, "REQUEST": true, "REPLY": true, "ADD": true,
-	"CANCEL": true, "REFRESH": true, "COUNTER": true, "DECLINECOUNTER": true,
-}
+// calendarMethods are the iTIP methods a notification may send: an invitation, or a
+// published event. CANCEL, REPLY and the rest act on events the recipient already has,
+// which a notification must not be able to do.
+var calendarMethods = map[string]bool{"PUBLISH": true, "REQUEST": true}
 
 var contentIDPattern = regexp.MustCompile(`^[A-Za-z0-9._@+-]{1,128}$`)
 
@@ -110,7 +110,7 @@ func Prepare(attachments []Attachment, limits Limits) ([]Attachment, error) {
 			return nil, fmt.Errorf("%w: attachments total over %d bytes", ErrInvalid, limits.MaxTotalBytes)
 		}
 
-		contentType, err := canonicalContentType(a.ContentType)
+		contentType, err := canonicalContentType(a.ContentType, a.Data)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s: %w", ErrInvalid, a.Filename, err)
 		}
@@ -144,7 +144,7 @@ func validateFilename(name string) error {
 	return nil
 }
 
-func canonicalContentType(raw string) (string, error) {
+func canonicalContentType(raw string, data []byte) (string, error) {
 	mediaType, params, err := mime.ParseMediaType(strings.TrimSpace(raw))
 	if err != nil {
 		return "", fmt.Errorf("content type %q: %w", raw, err)
@@ -159,18 +159,39 @@ func canonicalContentType(raw string) (string, error) {
 			canonical[key] = v
 		}
 	}
-	if method, present := canonical["method"]; present {
-		method = strings.ToUpper(method)
-		if !calendarMethods[method] {
-			return "", fmt.Errorf("calendar method %q is not an iTIP method", method)
+
+	if mediaType == mediaTypeCal || mediaType == mediaTypeICS {
+		method, calErr := calendarMethod(data)
+		if calErr != nil {
+			return "", calErr
 		}
-		canonical["method"] = method
+		if declared, present := canonical["method"]; present && !strings.EqualFold(declared, method) {
+			return "", fmt.Errorf("content type method %q does not match the calendar's METHOD %q", declared, method)
+		}
+		if mediaType == mediaTypeCal {
+			canonical["method"] = method
+		}
 	}
+
 	formatted := mime.FormatMediaType(mediaType, canonical)
 	if formatted == "" {
 		return "", fmt.Errorf("content type %q cannot be formatted", raw)
 	}
 	return formatted, nil
+}
+
+// calendarMethod returns the METHOD of an iCalendar object, which must be one a
+// notification may send.
+func calendarMethod(data []byte) (string, error) {
+	lines := unfold(string(data))
+	if !hasLine(lines, "BEGIN:VCALENDAR") {
+		return "", errors.New("calendar content is not an iCalendar object")
+	}
+	method := strings.ToUpper(propertyValue(lines, "METHOD"))
+	if !calendarMethods[method] {
+		return "", fmt.Errorf("calendar METHOD %q is not allowed: only REQUEST and PUBLISH", method)
+	}
+	return method, nil
 }
 
 // IsCalendar reports whether the attachment is an iCalendar object.
@@ -190,25 +211,20 @@ func (a Attachment) CalendarMethod() string {
 }
 
 // FromPayload returns the calendar a legacy client passed as the "ics" template
-// variable, as an attachment, or nil when there is none.
+// variable, as an attachment, or nil when there is none or it is not a REQUEST or
+// PUBLISH calendar.
 func FromPayload(payload map[string]any) []Attachment {
 	raw, ok := payload[PayloadKeyICS].(string)
 	if !ok || strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	lines := unfold(raw)
-	if !hasLine(lines, "BEGIN:VCALENDAR") {
+	method, err := calendarMethod([]byte(raw))
+	if err != nil {
 		return nil
-	}
-	params := map[string]string{}
-	// Only an iTIP method makes the calendar an invite; anything else is sent as a plain
-	// calendar rather than rejected.
-	if method := strings.ToUpper(propertyValue(lines, "METHOD")); calendarMethods[method] {
-		params["method"] = method
 	}
 	return []Attachment{{
 		Filename:    CompatICSFilename,
-		ContentType: mime.FormatMediaType(mediaTypeCal, params),
+		ContentType: mime.FormatMediaType(mediaTypeCal, map[string]string{"method": method}),
 		Data:        []byte(raw),
 	}}
 }
@@ -263,4 +279,15 @@ func propertyValue(lines []string, name string) string {
 		}
 	}
 	return ""
+}
+
+// ExtraKeyTrusted marks, in the extras of a queued notification, that the notification
+// service accepted its calendar and attachments from a trusted (internal or service)
+// caller. Integrations ignore them on notifications without it.
+const ExtraKeyTrusted = "attachments_trusted"
+
+// Trusted reports whether queued notification extras carry ExtraKeyTrusted.
+func Trusted(extras map[string]any) bool {
+	v, ok := extras[ExtraKeyTrusted].(string)
+	return ok && v == "true"
 }

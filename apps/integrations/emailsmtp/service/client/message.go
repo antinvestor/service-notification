@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"fmt"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
@@ -28,18 +29,38 @@ type outboundEmail struct {
 }
 
 // attachmentsFor returns the attachments a notification carries. Clients without
-// attachment support pass a calendar as the "ics" template variable; it is sent as
-// invite.ics on a best-effort basis: a calendar that cannot be attached is dropped and
-// the email still goes out, as it did before attachments were supported. A calendar
-// invite without attendees gets the recipient as attendee.
-func attachmentsFor(ctx context.Context, n *notificationv1.Notification, recipient *commonv1.ContactLink) []attachment.Attachment {
-	prepared, err := attachment.Prepare(attachment.FromPayload(n.GetPayload().AsMap()), attachment.DefaultLimits)
-	if err != nil {
-		util.Log(ctx).WithError(err).WithField("notification_id", n.GetId()).
-			Warn("ics template variable cannot be attached, sending without it")
+// attachment support pass a calendar as the "ics" template variable; it is honoured only
+// when the notification service marked the notification as coming from a trusted
+// (internal or service) caller, and is sent as invite.ics on a best-effort basis: a
+// calendar that cannot be attached is dropped and the email still goes out, as it did
+// before attachments were supported.
+//
+// Every calendar is made to come from the sender (its ORGANIZER is replaced by the
+// sender address) and invites without attendees get the recipient as attendee.
+func attachmentsFor(ctx context.Context, n *notificationv1.Notification, sender, recipient *commonv1.ContactLink) []attachment.Attachment {
+	if !attachment.Trusted(n.GetExtras().AsMap()) {
 		return nil
 	}
-	return withAttendees(prepared, recipient)
+	log := util.Log(ctx).WithField("notification_id", n.GetId())
+	prepared, err := attachment.Prepare(attachment.FromPayload(n.GetPayload().AsMap()), attachment.DefaultLimits)
+	if err != nil {
+		log.WithError(err).Warn("ics template variable cannot be attached, sending without it")
+		return nil
+	}
+
+	out := make([]attachment.Attachment, 0, len(prepared))
+	for _, a := range prepared {
+		if a.IsCalendar() {
+			data, ok := attachment.WithOrganizer(a.Data, sender.GetDetail(), sender.GetProfileName())
+			if !ok {
+				log.WithField("filename", a.Filename).Warn("calendar cannot be sent from the sender address, sending without it")
+				continue
+			}
+			a.Data = data
+		}
+		out = append(out, a)
+	}
+	return withAttendees(out, recipient)
 }
 
 // withAttendees adds the recipient to calendar invites that name no attendee, unless
@@ -78,11 +99,11 @@ func buildMessage(email outboundEmail) (*mail.Msg, error) {
 
 	if email.from != "" {
 		if err := msg.From(email.from); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("email sender %q: %w", email.from, err)
 		}
 	}
 	if err := msg.To(email.to); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("email recipient %q: %w", email.to, err)
 	}
 
 	msg.SetGenHeader("X-PM-Metadata-notification-id", email.messageID)

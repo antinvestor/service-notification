@@ -3,6 +3,9 @@ package models
 import (
 	"context"
 	"testing"
+
+	"github.com/antinvestor/service-notification/pkg/attachment"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSelectMessageBody(t *testing.T) {
@@ -105,4 +108,15 @@ func TestNewFallbackNotification(t *testing.T) {
 	if parent.Payload["code"] != "1234" {
 		t.Fatal("child payload must be a copy, not shared with the parent")
 	}
+}
+
+// The trust mark comes from the model, never from template content: a template part
+// named like the mark cannot set it.
+func TestToAPIAttachmentsTrustedMark(t *testing.T) {
+	n := &Notification{AttachmentsTrusted: false}
+	extras := n.ToAPI(nil, nil, map[string]string{attachment.ExtraKeyTrusted: "true", "text": "x"}).GetExtras().AsMap()
+	require.False(t, attachment.Trusted(extras))
+
+	n.AttachmentsTrusted = true
+	require.True(t, attachment.Trusted(n.ToAPI(nil, nil, map[string]string{"text": "x"}).GetExtras().AsMap()))
 }

@@ -14,7 +14,7 @@ import (
 )
 
 // The ATS passes its interview calendar as the "ics" template variable. It must reach the
-// email integration byte for byte (CRLF line endings included) through the database and
+// email integration, with the trust mark Send gave it, byte for byte (CRLF line endings included) through the database and
 // the integration queue's binary encoding, which is what the integration attaches.
 func (s *SaveOrderingSuite) Test_ICSPayloadReachesIntegrationIntact() {
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
@@ -33,6 +33,7 @@ func (s *SaveOrderingSuite) Test_ICSPayloadReachesIntegrationIntact() {
 			Data:      "Booked",
 		})
 		n.TenantID, n.PartitionID = seededTenantID, seededPartitionID
+		n.AttachmentsTrusted = true
 
 		require.NoError(t, NewNotificationSave(ctx, &recordingEvents{}, repos.notifications, repos.statuses).Execute(ctx, n))
 		saved, err := repos.notifications.GetByID(ctx, n.GetID())
@@ -43,6 +44,8 @@ func (s *SaveOrderingSuite) Test_ICSPayloadReachesIntegrationIntact() {
 		received := &notificationv1.Notification{}
 		require.NoError(t, proto.Unmarshal(wire, received))
 
+		require.True(t, saved.AttachmentsTrusted, "the trust mark is stored")
+		require.True(t, attachment.Trusted(received.GetExtras().AsMap()), "and reaches the integration")
 		got := attachment.FromPayload(received.GetPayload().AsMap())
 		require.Len(t, got, 1)
 		require.Equal(t, attachment.CompatICSFilename, got[0].Filename)

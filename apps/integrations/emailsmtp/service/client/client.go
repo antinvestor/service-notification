@@ -233,7 +233,7 @@ func (ms *Client) Send(ctx context.Context, credentials map[string]string, notif
 		return fmt.Errorf("email body is empty: provide either text or html content")
 	}
 
-	attachments := attachmentsFor(ctx, notification, recipient)
+	attachments := attachmentsFor(ctx, notification, sender, recipient)
 
 	email := outboundEmail{
 		messageID:   notification.GetId(),
@@ -254,31 +254,33 @@ func (ms *Client) Send(ctx context.Context, credentials map[string]string, notif
 		return err
 	}
 
-	return classifySendError(ms.sendEmailWithRetry(ctx, credentials, conn, email))
+	return ms.sendEmailWithRetry(ctx, credentials, conn, email)
 }
 
-// permanentSMTPCodes are replies that reject the message or its recipient: sending the
-// same message again cannot succeed.
-var permanentSMTPCodes = map[int]bool{
-	550: true, // mailbox unavailable
-	552: true, // message size exceeded
-	553: true, // mailbox name not allowed
-	554: true, // transaction failed / rejected
-}
+// mailboxFull is the enhanced status of a full mailbox (RFC 3463): reported with a 5xx
+// code by many servers, it clears once the recipient makes room.
+const mailboxFull = "5.2.2"
 
-// classifySendError marks SMTP rejections of the message as permanent failures; anything
-// else (connection, temporary and authentication errors) stays retriable.
+// classifySendError marks SMTP replies that reject the message or its recipient for good
+// (5xx, other than a full mailbox) as permanent failures. Temporary (4xx), connection and
+// protocol errors stay retriable.
 func classifySendError(err error) error {
-	var sendErr *mail.SendError
-	if errors.As(err, &sendErr) && permanentSMTPCodes[sendErr.ErrorCode()] {
-		return apperrors.ErrInvalidInput.Extend(err.Error())
+	if !isPermanentRejection(err) {
+		return err
 	}
-	return err
+	return apperrors.ErrInvalidInput.Extend(err.Error())
 }
 
-// sendEmailWithRetry sends the email, and on failure sends it once more on a new
-// connection. Each attempt builds its own message: a failed write can leave a message's
-// attachment readers part-way through, which would send them truncated.
+func isPermanentRejection(err error) bool {
+	var sendErr *mail.SendError
+	return errors.As(err, &sendErr) && !sendErr.IsTemp() && sendErr.ErrorCode() >= 500 &&
+		sendErr.EnhancedStatusCode() != mailboxFull
+}
+
+// sendEmailWithRetry sends the email, and when that fails other than permanently sends
+// it once more on a new connection. Each attempt builds its own message: a failed write
+// can leave a message's attachment readers part-way through, which would send them
+// truncated.
 func (ms *Client) sendEmailWithRetry(ctx context.Context, credentials map[string]string, conn *connectedClient, email outboundEmail) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
@@ -289,26 +291,31 @@ func (ms *Client) sendEmailWithRetry(ctx context.Context, credentials map[string
 	}
 
 	err = conn.client.Send(msg)
-	if err != nil {
-		partitionID := credentials[constants.PartitionIDHeaderName]
-		ms.connMap.Delete(partitionID)
-		_ = conn.client.Close()
-
-		newConn, dialErr := ms.getConnectedClient(ctx, credentials)
-		if dialErr != nil {
-			return fmt.Errorf("send failed and reconnect failed: %w (original: %v)", dialErr, err)
-		}
-
-		newConn.mu.Lock()
-		defer newConn.mu.Unlock()
-		retryMsg, buildErr := buildMessage(email)
-		if buildErr != nil {
-			return buildErr
-		}
-		if retryErr := newConn.client.Send(retryMsg); retryErr != nil {
-			return fmt.Errorf("send failed after retry: %w", retryErr)
-		}
+	if err == nil {
+		return nil
 	}
 
+	partitionID := credentials[constants.PartitionIDHeaderName]
+	ms.connMap.Delete(partitionID)
+	_ = conn.client.Close()
+
+	if isPermanentRejection(err) {
+		return classifySendError(err)
+	}
+
+	newConn, dialErr := ms.getConnectedClient(ctx, credentials)
+	if dialErr != nil {
+		return fmt.Errorf("send failed and reconnect failed: %w (original: %v)", dialErr, err)
+	}
+
+	newConn.mu.Lock()
+	defer newConn.mu.Unlock()
+	retryMsg, err := buildMessage(email)
+	if err != nil {
+		return err
+	}
+	if retryErr := newConn.client.Send(retryMsg); retryErr != nil {
+		return classifySendError(fmt.Errorf("send failed after retry: %w", retryErr))
+	}
 	return nil
 }

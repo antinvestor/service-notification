@@ -14,6 +14,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/events"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
+	"github.com/antinvestor/service-notification/pkg/attachment"
 	"github.com/pitabwire/frame/v3/data"
 	fevents "github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/frame/v3/security"
@@ -97,6 +98,37 @@ func (nb *notificationBusiness) usesPriorityLane(ctx context.Context, template s
 	return claims != nil && claims.IsInternalSystem()
 }
 
+// trustAttachments decides whether the caller may send attachments: only internal
+// services and callers holding the service role in their partition may. A tenant user
+// with notification_send could otherwise mail any calendar (organizer, alarms, links)
+// under the partition's name, so their calendars are dropped here. The decision is
+// stored with the notification for the integrations to enforce.
+func (nb *notificationBusiness) trustAttachments(ctx context.Context, n *models.Notification) error {
+	trusted, err := nb.callerIsService(ctx)
+	if err != nil {
+		return err
+	}
+	n.AttachmentsTrusted = trusted
+	if !trusted {
+		delete(n.Payload, attachment.PayloadKeyICS)
+	}
+	return nil
+}
+
+func (nb *notificationBusiness) callerIsService(ctx context.Context) (bool, error) {
+	claims := security.ClaimsFromContext(ctx)
+	if claims == nil {
+		return false, nil
+	}
+	if claims.IsInternalSystem() {
+		return true, nil
+	}
+	if nb.staff == nil {
+		return false, nil
+	}
+	return nb.staff.IsService(ctx)
+}
+
 // rerouteReleased routes a released notification that was never routed (the routing
 // emit was lost), through the same claim the save handler takes, so a routing still in
 // flight (claim within its timeout) is not doubled.
@@ -176,6 +208,10 @@ func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificat
 
 	n := models.NotificationFromAPI(ctx, message)
 	n.OutBound = true
+	if err := nb.trustAttachments(ctx, n); err != nil {
+		logger.WithError(err).Warn("could not check whether the caller may send attachments")
+		return nil, err
+	}
 	if message.AutoRelease {
 		releaseDate := time.Now()
 		n.ReleasedAt = &releaseDate

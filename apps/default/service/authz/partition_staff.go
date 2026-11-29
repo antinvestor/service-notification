@@ -28,6 +28,16 @@ func NewStaffChecker(auth security.Authorizer) *StaffChecker {
 // IsStaff reports whether the caller holds one of StaffRoles on its partition in the
 // notification namespace.
 func (c *StaffChecker) IsStaff(ctx context.Context) (bool, error) {
+	return c.holdsAny(ctx, StaffRoles)
+}
+
+// IsService reports whether the caller holds the service role on its partition in the
+// notification namespace.
+func (c *StaffChecker) IsService(ctx context.Context) (bool, error) {
+	return c.holdsAny(ctx, []string{RoleService})
+}
+
+func (c *StaffChecker) holdsAny(ctx context.Context, roles []string) (bool, error) {
 	claims := security.ClaimsFromContext(ctx)
 	if claims == nil || claims.GetProfileID() == "" || claims.GetTenantID() == "" || claims.GetPartitionID() == "" {
 		return false, nil
@@ -37,7 +47,7 @@ func (c *StaffChecker) IsStaff(ctx context.Context) (bool, error) {
 		ID:        fmt.Sprintf("%s/%s", claims.GetTenantID(), claims.GetPartitionID()),
 	}
 	subject := security.SubjectRef{Namespace: NamespaceProfile, ID: claims.GetProfileID()}
-	for _, role := range StaffRoles {
+	for _, role := range roles {
 		result, err := c.auth.Check(ctx, security.CheckRequest{Object: object, Permission: role, Subject: subject})
 		if err != nil {
 			return false, err

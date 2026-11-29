@@ -3,17 +3,28 @@ package attachment
 import (
 	"bytes"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
+	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
+	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 const sampleICS = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Stawi//ATS//EN\r\nCALSCALE:GREGORIAN\r\n" +
 	"METHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:iv1@stawi-ats\r\nDTSTAMP:20261129T080000Z\r\n" +
 	"DTSTART:20261201T090000Z\r\nDTEND:20261201T093000Z\r\nSUMMARY:Interview: Go Engineer\r\n" +
 	"ORGANIZER:mailto:noreply@stawi.local\r\nSTATUS:CONFIRMED\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+var (
+	publishICS  = strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:PUBLISH", 1)
+	cancelICS   = strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:CANCEL", 1)
+	noMethodICS = strings.Replace(sampleICS, "METHOD:REQUEST\r\n", "", 1)
+)
 
 func TestPrepare(t *testing.T) {
 	big := bytes.Repeat([]byte("a"), DefaultLimits.MaxBytes+1)
@@ -31,6 +42,33 @@ func TestPrepare(t *testing.T) {
 			in:     []Attachment{{Filename: "invite.ics", ContentType: "text/calendar; method=REQUEST", Data: []byte(sampleICS)}},
 			wantCT: []string{"text/calendar; method=REQUEST"},
 		},
+		{
+			name:   "calendar method comes from the calendar when the content type has none",
+			in:     []Attachment{{Filename: "invite.ics", ContentType: "text/calendar", Data: []byte(sampleICS)}},
+			wantCT: []string{"text/calendar; method=REQUEST"},
+		},
+		{
+			name: "calendar charset is dropped (iCalendar is UTF-8)",
+			in: []Attachment{{Filename: "invite.ics", ContentType: "text/calendar; charset=utf-8; method=request",
+				Data: []byte(sampleICS)}},
+			wantCT: []string{"text/calendar; method=REQUEST"},
+		},
+		{
+			name:   "publish is allowed",
+			in:     []Attachment{{Filename: "e.ics", ContentType: "text/calendar", Data: []byte(publishICS)}},
+			wantCT: []string{"text/calendar; method=PUBLISH"},
+		},
+		{
+			name:   "application/ics keeps its type",
+			in:     []Attachment{{Filename: "invite.ics", ContentType: "application/ics", Data: []byte(sampleICS)}},
+			wantCT: []string{"application/ics"},
+		},
+		{name: "calendar cancel is refused", in: []Attachment{{Filename: "c.ics", ContentType: "text/calendar", Data: []byte(cancelICS)}}, wantErr: true},
+		{name: "calendar cancel is refused as application/ics", in: []Attachment{{Filename: "c.ics", ContentType: "application/ics", Data: []byte(cancelICS)}}, wantErr: true},
+		{name: "calendar without a method is refused", in: []Attachment{{Filename: "c.ics", ContentType: "text/calendar", Data: []byte(noMethodICS)}}, wantErr: true},
+		{name: "method parameter must match the calendar", in: []Attachment{{Filename: "c.ics", ContentType: "text/calendar; method=PUBLISH", Data: []byte(sampleICS)}}, wantErr: true},
+		{name: "cancel method parameter is refused", in: []Attachment{{Filename: "c.ics", ContentType: "text/calendar; method=CANCEL", Data: []byte(cancelICS)}}, wantErr: true},
+		{name: "calendar type without a calendar", in: []Attachment{{Filename: "c.ics", ContentType: "text/calendar", Data: []byte("METHOD:REQUEST")}}, wantErr: true},
 		{
 			name:   "content type is canonicalised",
 			in:     []Attachment{{Filename: "a.pdf", ContentType: " Application/PDF ", Data: []byte("%PDF")}},
@@ -109,12 +147,28 @@ func TestPrepareDoesNotMutateInput(t *testing.T) {
 	require.Equal(t, "Application/PDF", in[0].ContentType)
 }
 
+// Attachments ride the integration queue inside one message, and NATS rejects messages
+// over its default 1 MiB max_payload. A notification carrying the most the limits allow,
+// with generous rendered bodies, must still fit.
 func TestDefaultLimitsFitTheQueue(t *testing.T) {
-	// Attachments ride the integration queue inside one message; NATS rejects messages
-	// over its default 1 MiB max_payload, which must leave room for the rendered bodies.
-	require.LessOrEqual(t, DefaultLimits.MaxTotalBytes, 768*1024)
-	require.LessOrEqual(t, DefaultLimits.MaxBytes, DefaultLimits.MaxTotalBytes)
-	require.Equal(t, 5, DefaultLimits.MaxCount)
+	ics := sampleICS + strings.Repeat("X", DefaultLimits.MaxTotalBytes-len(sampleICS))
+	payload, err := structpb.NewStruct(map[string]any{PayloadKeyICS: ics, "job_title": strings.Repeat("j", 256)})
+	require.NoError(t, err)
+	extras, err := structpb.NewStruct(map[string]any{
+		"subject": strings.Repeat("s", 998),
+		"html":    strings.Repeat("h", 64*1024),
+		"text":    strings.Repeat("t", 32*1024),
+	})
+	require.NoError(t, err)
+	n := &notificationv1.Notification{
+		Id: strings.Repeat("i", 40), Type: "email", Template: strings.Repeat("t", 100), Data: strings.Repeat("d", 32*1024),
+		Source:    &commonv1.ContactLink{ProfileId: strings.Repeat("p", 40), ContactId: strings.Repeat("c", 40), Detail: strings.Repeat("e", 254)},
+		Recipient: &commonv1.ContactLink{ProfileId: strings.Repeat("p", 40), ContactId: strings.Repeat("c", 40), Detail: strings.Repeat("e", 254)},
+		Payload:   payload, Extras: extras,
+	}
+	wire, err := proto.Marshal(n)
+	require.NoError(t, err)
+	require.Less(t, len(wire), 1024*1024, "worst-case notification is %d bytes", len(wire))
 }
 
 func TestFromPayload(t *testing.T) {
@@ -135,23 +189,13 @@ func TestFromPayload(t *testing.T) {
 			want:    []Attachment{{Filename: CompatICSFilename, ContentType: "text/calendar; method=REQUEST", Data: []byte(sampleICS)}},
 		},
 		{
-			name:    "ics cancel keeps its method",
-			payload: map[string]any{"ics": strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:CANCEL", 1)},
-			want: []Attachment{{Filename: CompatICSFilename, ContentType: "text/calendar; method=CANCEL",
-				Data: []byte(strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:CANCEL", 1))}},
+			name:    "ics publish",
+			payload: map[string]any{"ics": publishICS},
+			want:    []Attachment{{Filename: CompatICSFilename, ContentType: "text/calendar; method=PUBLISH", Data: []byte(publishICS)}},
 		},
-		{
-			name:    "ics with a non-iTIP method is a plain calendar",
-			payload: map[string]any{"ics": strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:X-PROPOSE", 1)},
-			want: []Attachment{{Filename: CompatICSFilename, ContentType: "text/calendar",
-				Data: []byte(strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:X-PROPOSE", 1))}},
-		},
-		{
-			name:    "ics without method is a plain calendar",
-			payload: map[string]any{"ics": strings.Replace(sampleICS, "METHOD:REQUEST\r\n", "", 1)},
-			want: []Attachment{{Filename: CompatICSFilename, ContentType: "text/calendar",
-				Data: []byte(strings.Replace(sampleICS, "METHOD:REQUEST\r\n", "", 1))}},
-		},
+		{name: "ics cancel is not sent", payload: map[string]any{"ics": cancelICS}},
+		{name: "ics with a non-iTIP method is not sent", payload: map[string]any{"ics": strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:X-PROPOSE", 1)}},
+		{name: "ics without method is not sent", payload: map[string]any{"ics": noMethodICS}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,10 +228,10 @@ func TestWithAttendee(t *testing.T) {
 		require.True(t, ok)
 		require.Contains(t, unfoldCRLF(out), "\r\nATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com\r\nEND:VEVENT")
 	})
-	t.Run("name quotes and control characters are dropped", func(t *testing.T) {
-		out, ok := WithAttendee([]byte(sampleICS), "jane@example.com", "Ja\"ne\r\nX:y")
+	t.Run("name is escaped per RFC 6868 and control characters are dropped", func(t *testing.T) {
+		out, ok := WithAttendee([]byte(sampleICS), "jane@example.com", "Ja\"ne^\r\nX:y")
 		require.True(t, ok)
-		require.Contains(t, string(out), "ATTENDEE;CN=\"JaneX:y\";")
+		require.Contains(t, unfoldCRLF(out), "ATTENDEE;CN=\"Ja^'ne^^X:y\";")
 	})
 	t.Run("long lines are folded at 75 octets", func(t *testing.T) {
 		out, ok := WithAttendee([]byte(sampleICS), "a.very.long.mailbox.name.for.folding@subdomain.example.com", "Someone With A Long Name")
@@ -258,4 +302,47 @@ func TestFoldKeepsUTF8Intact(t *testing.T) {
 		require.True(t, utf8.ValidString(line), line)
 	}
 	require.Contains(t, unfoldCRLF(out), `CN="`+strings.Repeat("Ñ", 60)+`"`)
+}
+
+func TestWithOrganizer(t *testing.T) {
+	t.Run("replaces a spoofed organizer with the sender", func(t *testing.T) {
+		spoofed := strings.Replace(sampleICS, "ORGANIZER:mailto:noreply@stawi.local",
+			"ORGANIZER;CN=\"PayPal Security\";SENT-BY=\"mailto:x@evil.example\":mailto:service@pa\r\n ypal.com", 1)
+		out, ok := WithOrganizer([]byte(spoofed), "support@stawi.org", "Stawi")
+		require.True(t, ok)
+		s := unfoldCRLF(out)
+		require.Contains(t, s, "\r\nORGANIZER;CN=\"Stawi\":mailto:support@stawi.org\r\nSTATUS:CONFIRMED")
+		require.NotContains(t, s, "paypal")
+		require.NotContains(t, s, "PayPal")
+		require.Equal(t, 1, strings.Count(s, "ORGANIZER"))
+	})
+	t.Run("without a name", func(t *testing.T) {
+		out, ok := WithOrganizer([]byte(sampleICS), "support@stawi.org", "")
+		require.True(t, ok)
+		require.Contains(t, unfoldCRLF(out), "\r\nORGANIZER:mailto:support@stawi.org\r\n")
+	})
+	t.Run("adds a missing organizer to the event", func(t *testing.T) {
+		missing := strings.Replace(sampleICS, "ORGANIZER:mailto:noreply@stawi.local\r\n", "", 1)
+		out, ok := WithOrganizer([]byte(missing), "support@stawi.org", "")
+		require.True(t, ok)
+		require.Contains(t, unfoldCRLF(out), "ORGANIZER:mailto:support@stawi.org\r\nEND:VEVENT")
+	})
+	t.Run("lower-case property names are replaced too", func(t *testing.T) {
+		lower := strings.Replace(sampleICS, "ORGANIZER:", "organizer:", 1)
+		out, ok := WithOrganizer([]byte(lower), "support@stawi.org", "")
+		require.True(t, ok)
+		require.NotContains(t, string(out), "noreply@stawi.local")
+	})
+	for _, email := range []string{"", "not-an-email", "a@b.c\r\nATTENDEE:mailto:x@y", "a;b@example.com"} {
+		t.Run("refuses sender "+strconv.Quote(email), func(t *testing.T) {
+			out, ok := WithOrganizer([]byte(sampleICS), email, "")
+			require.False(t, ok)
+			require.Equal(t, sampleICS, string(out))
+		})
+	}
+	t.Run("refuses a calendar without an event", func(t *testing.T) {
+		ics := "BEGIN:VCALENDAR\r\nMETHOD:PUBLISH\r\nEND:VCALENDAR\r\n"
+		_, ok := WithOrganizer([]byte(ics), "support@stawi.org", "")
+		require.False(t, ok)
+	})
 }

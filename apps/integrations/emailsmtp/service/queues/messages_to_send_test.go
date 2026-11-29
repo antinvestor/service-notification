@@ -11,6 +11,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/integrations/emailsmtp/config"
 	"github.com/antinvestor/service-notification/apps/integrations/emailsmtp/service/client"
 	"github.com/antinvestor/service-notification/apps/integrations/emailsmtp/service/smtptest"
+	"github.com/antinvestor/service-notification/pkg/attachment"
 	"github.com/antinvestor/service-notification/pkg/constants"
 	"github.com/antinvestor/service-notification/pkg/events"
 	frameEvents "github.com/pitabwire/frame/v3/events"
@@ -51,9 +52,20 @@ func (r *statusRecorder) last(t *testing.T) *commonv1.StatusUpdateRequest {
 
 func queuedNotification(t *testing.T, ics string) []byte {
 	t.Helper()
+	return queuedNotificationFrom(t, ics, true)
+}
+
+// queuedNotificationFrom is a notification as the notification service queues it; trusted
+// is whether it accepted the calendar from the caller.
+func queuedNotificationFrom(t *testing.T, ics string, trusted bool) []byte {
+	t.Helper()
 	payload, err := structpb.NewStruct(map[string]any{"ics": ics, "job_title": "Go Engineer"})
 	require.NoError(t, err)
-	extras, err := structpb.NewStruct(map[string]any{"subject": "Interview", "text": "Booked", "html": "<p>Booked</p>"})
+	extra := map[string]any{"subject": "Interview", "text": "Booked", "html": "<p>Booked</p>"}
+	if trusted {
+		extra[attachment.ExtraKeyTrusted] = "true"
+	}
+	extras, err := structpb.NewStruct(extra)
 	require.NoError(t, err)
 	raw, err := proto.Marshal(&notificationv1.Notification{
 		Id:        "n-queue",
@@ -95,6 +107,20 @@ func TestHandleSendsQueuedInvite(t *testing.T) {
 	require.Contains(t, raw, `Content-Disposition: attachment; filename="invite.ics"`)
 }
 
+// A calendar from a caller the notification service did not trust is not attached.
+func TestHandleIgnoresUntrustedCalendar(t *testing.T) {
+	srv, rec, handler := newHandler(t)
+
+	err := handler.Handle(t.Context(), map[string]string{constants.PartitionIDHeaderName: "p1"}, queuedNotificationFrom(t, interviewICS, false))
+	require.NoError(t, err)
+
+	require.Equal(t, commonv1.STATUS_SUCCESSFUL, rec.last(t).GetStatus())
+	_, messages := srv.Snapshot()
+	require.Len(t, messages, 1)
+	require.NotContains(t, messages[0], "text/calendar")
+	require.NotContains(t, messages[0], "invite.ics")
+}
+
 // A calendar too large to attach is dropped: the email still goes out, as it did before
 // attachments were supported.
 func TestHandleSendsEmailWithoutOversizedInvite(t *testing.T) {
@@ -115,7 +141,7 @@ func TestHandleSendsEmailWithoutOversizedInvite(t *testing.T) {
 // retried forever.
 func TestHandleFailsPermanentRejection(t *testing.T) {
 	srv, rec, handler := newHandler(t)
-	srv.ReplyToData("552 5.3.4 message size exceeds fixed limit", "552 5.3.4 message size exceeds fixed limit")
+	srv.ReplyToData("552 5.3.4 message size exceeds fixed limit")
 
 	err := handler.Handle(t.Context(), map[string]string{constants.PartitionIDHeaderName: "p1"}, queuedNotification(t, interviewICS))
 	require.NoError(t, err)
