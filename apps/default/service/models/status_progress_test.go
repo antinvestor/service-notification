@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
+	"github.com/pitabwire/frame/v3/data"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,14 +35,28 @@ func TestNotificationStatusSupersedes(t *testing.T) {
 		{name: "routing after in process", next: routed, current: inProcess, want: false},
 		{name: "in process after success", next: inProcess, current: success, want: false},
 		{name: "queued after failure", next: routed, current: failed, want: false},
-		{name: "failure after success", next: failed, current: success, want: true},
+		{name: "late failure after success", next: failed, current: success, want: false},
 		{name: "success after failure", next: success, current: failed, want: true},
+		{name: "failure the provider reports after the success", next: withProviderTime(failed, "2026-11-29T10:00:05Z"),
+			current: withProviderTime(success, "2026-11-29T10:00:00Z"), want: true},
+		{name: "failure the provider reports before the success", next: withProviderTime(failed, "2026-11-29T09:59:00Z"),
+			current: withProviderTime(success, "2026-11-29T10:00:00Z"), want: false},
+		{name: "failure with a provider time over a success without one", next: withProviderTime(failed, "2026-11-29T10:00:05Z"),
+			current: success, want: false},
+		{name: "repeated failure", next: st("g", commonv1.STATE_INACTIVE, commonv1.STATUS_FAILED), current: failed, want: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, tt.next.Supersedes(tt.current))
 		})
 	}
+}
+
+func withProviderTime(s *NotificationStatus, at string) *NotificationStatus {
+	c := *s
+	c.ID = s.ID + "-" + at
+	c.Extra = data.JSONMap{StatusExtraProviderTime: at}
+	return &c
 }
 
 func TestNewInitialStatus(t *testing.T) {

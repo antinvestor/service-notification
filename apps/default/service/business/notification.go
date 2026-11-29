@@ -16,6 +16,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/pitabwire/frame/v3/data"
 	fevents "github.com/pitabwire/frame/v3/events"
+	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/frame/v3/workerpool"
 	"github.com/pitabwire/util"
 )
@@ -77,6 +78,18 @@ func WithPriorityTemplates(names ...string) Option {
 	}
 }
 
+// usesPriorityLane reports whether a send skips the bulk queue: only an internal service
+// (contact verification is sent by service-profile) sending an allow-listed template.
+// Anyone else holding notification_send stays on the shared queue, so the lane cannot be
+// used to jump a backlog.
+func (nb *notificationBusiness) usesPriorityLane(ctx context.Context, template string) bool {
+	if _, ok := nb.priorityTemplates[template]; !ok {
+		return false
+	}
+	claims := security.ClaimsFromContext(ctx)
+	return claims != nil && claims.IsInternalSystem()
+}
+
 type notificationBusiness struct {
 	staff                  staffChecker
 	sensitiveTemplates     map[string]struct{}
@@ -127,7 +140,7 @@ func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificat
 
 	n.TemplateID = templateID
 
-	if _, ok := nb.priorityTemplates[message.GetTemplate()]; ok {
+	if nb.usesPriorityLane(ctx, message.GetTemplate()) {
 		ctx = events.WithPriorityLane(ctx)
 	}
 

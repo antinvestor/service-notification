@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
@@ -90,51 +91,101 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 			logger.WithError(getErr).Error("could not load existing notification")
 			return getErr
 		}
-		if commonv1.STATE(stored.State) != commonv1.STATE_CREATED {
-			logger.Debug("notification already exists and has progressed, skipping duplicate")
-			return nil
-		}
-		logger.Debug("notification already exists but has not progressed, resuming")
 		notification = stored
 	}
 
-	if !notification.OutBound {
-		err = e.eventMan.Emit(ctx, NotificationInRouteEvent, notification.GetID())
-		if err != nil {
-			logger.WithError(err).Error("could not emit for in route")
-			return err
-		}
+	// Unreleased sends only record that they wait for release; that is idempotent.
+	if notification.OutBound && !notification.IsReleased() {
+		return e.markPendingRelease(ctx, logger, notification)
+	}
 
-		logger.Debug("event handler completed successfully")
+	// Route once: whichever delivery of this save moves the notification out of CREATED
+	// emits the routing step; a redelivery or a concurrent delivery finds it claimed.
+	claimed, err := e.claimRouting(ctx, notification)
+	if err != nil {
+		logger.WithError(err).Error("could not claim notification for routing")
+		return err
+	}
+	if !claimed {
+		logger.Debug("notification already claimed for routing, skipping duplicate")
 		return nil
 	}
 
-	if notification.IsReleased() {
-		err = e.eventMan.Emit(ctx, NotificationOutRouteEvent, notification.GetID())
-		if err != nil {
-			logger.WithError(err).Error("could not emit for queue out")
-			return err
+	next := NotificationOutRouteEvent
+	if !notification.OutBound {
+		next = NotificationInRouteEvent
+	}
+	if err = e.eventMan.Emit(ctx, next, notification.GetID()); err != nil {
+		logger.WithError(err).Error("could not emit routing step")
+		// Hand the claim back so the redelivered save can route it.
+		if releaseErr := e.releaseRoutingClaim(ctx, notification); releaseErr != nil {
+			logger.WithError(releaseErr).Warn("could not release routing claim; Release recovers it")
 		}
-	} else {
-		nStatus := models.NotificationStatus{
-			NotificationID: notification.GetID(),
-			State:          int32(commonv1.STATE_CHECKED.Number()),
-			Status:         int32(commonv1.STATUS_QUEUED.Number()),
-			Extra: data.JSONMap{
-				"step": "pending_release",
-			},
-		}
-
-		nStatus.GenID(ctx)
-
-		// Queue out notification status for further processing
-		err = e.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
-		if err != nil {
-			logger.WithError(err).Error("could not emit status")
-			return err
-		}
+		return err
 	}
 
 	logger.Debug("event handler completed successfully")
+	return nil
+}
+
+// maxRoutingClaimAttempts bounds retries when other updates race the claim.
+const maxRoutingClaimAttempts = 5
+
+// claimRouting moves the notification from CREATED to CHECKED with a version-conditional
+// update. It reports false when the notification already left CREATED, so exactly one
+// delivery of a save routes it.
+func (e *NotificationSave) claimRouting(ctx context.Context, n *models.Notification) (bool, error) {
+	for range maxRoutingClaimAttempts {
+		if commonv1.STATE(n.State) != commonv1.STATE_CREATED {
+			return false, nil
+		}
+		n.State = int32(commonv1.STATE_CHECKED)
+		updated, err := e.notificationRepo.Update(ctx, n, "state", "version", "modified_at")
+		if err != nil {
+			return false, err
+		}
+		if updated > 0 {
+			return true, nil
+		}
+		// Another update won; look again.
+		if n, err = e.notificationRepo.GetByID(ctx, n.GetID()); err != nil {
+			return false, err
+		}
+	}
+	return false, fmt.Errorf("notification %s kept changing while claiming it for routing", n.GetID())
+}
+
+// releaseRoutingClaim returns a claimed notification to CREATED after the routing emit
+// failed, unless something else has moved it on meanwhile.
+func (e *NotificationSave) releaseRoutingClaim(ctx context.Context, n *models.Notification) error {
+	if commonv1.STATE(n.State) != commonv1.STATE_CHECKED {
+		return nil
+	}
+	n.State = int32(commonv1.STATE_CREATED)
+	_, err := e.notificationRepo.Update(ctx, n, "state", "version", "modified_at")
+	return err
+}
+
+// markPendingRelease records that an unreleased send waits for Release. A redelivery
+// after the status moved on records nothing.
+func (e *NotificationSave) markPendingRelease(ctx context.Context, logger *util.LogEntry, notification *models.Notification) error {
+	if commonv1.STATE(notification.State) != commonv1.STATE_CREATED {
+		return nil
+	}
+
+	nStatus := models.NotificationStatus{
+		NotificationID: notification.GetID(),
+		State:          int32(commonv1.STATE_CHECKED.Number()),
+		Status:         int32(commonv1.STATUS_QUEUED.Number()),
+		Extra: data.JSONMap{
+			"step": "pending_release",
+		},
+	}
+	nStatus.GenID(ctx)
+
+	if err := e.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus); err != nil {
+		logger.WithError(err).Error("could not emit status")
+		return err
+	}
 	return nil
 }

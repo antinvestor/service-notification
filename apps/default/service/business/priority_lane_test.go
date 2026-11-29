@@ -13,6 +13,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/tests"
 	fevents "github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/frame/v3/frametests/definition"
+	"github.com/pitabwire/frame/v3/security"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
@@ -45,8 +46,8 @@ func (r *laneRecorder) Emit(ctx context.Context, name string, payload any) error
 	return nil
 }
 
-// Contact verification codes go on the priority lane; other sends stay on the shared
-// queue. Either way a send is one save event carrying the notification, and the response
+// Contact verification codes sent by an internal service go on the priority lane; other
+// sends, and the same template sent by anyone else, stay on the shared queue. Either way a send is one save event carrying the notification, and the response
 // names the initial status the save handler writes.
 func (s *LaneTestSuite) TestQueueOutSelectsLaneByTemplate() {
 	const verificationTemplate = "template.profilev1.contact.verification"
@@ -54,10 +55,14 @@ func (s *LaneTestSuite) TestQueueOutSelectsLaneByTemplate() {
 	testCases := []struct {
 		name         string
 		template     string
+		internal     bool
 		wantPriority bool
 	}{
-		{name: "contact verification is latency critical", template: verificationTemplate, wantPriority: true},
-		{name: "untemplated send is bulk", template: "", wantPriority: false},
+		{name: "service sending contact verification is latency critical", template: verificationTemplate,
+			internal: true, wantPriority: true},
+		{name: "user sending the verification template stays bulk", template: verificationTemplate,
+			internal: false, wantPriority: false},
+		{name: "service sending an untemplated message is bulk", template: "", internal: true, wantPriority: false},
 	}
 
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
@@ -70,7 +75,14 @@ func (s *LaneTestSuite) TestQueueOutSelectsLaneByTemplate() {
 					res.NotificationRepo, res.NotificationStatusRepo, res.LanguageRepo, res.TemplateRepo,
 					res.TemplateDataRepo, res.RouteRepo, business.WithPriorityTemplates(verificationTemplate))
 
-				got, err := nb.QueueOut(ctx, &notificationv1.Notification{
+				claims := &security.AuthenticationClaims{TenantID: "t", PartitionID: "p"}
+				claims.Subject = "caller"
+				if tc.internal {
+					claims.Roles = []string{security.ConstantSystemInternalRole}
+				}
+				callerCtx := claims.ClaimsToContext(ctx)
+
+				got, err := nb.QueueOut(callerCtx, &notificationv1.Notification{
 					Language:    "en",
 					Recipient:   &commonv1.ContactLink{ContactId: "contact-1"},
 					Data:        "123456",

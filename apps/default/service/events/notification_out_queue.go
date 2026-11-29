@@ -97,6 +97,12 @@ func (event *NotificationOutQueue) Execute(ctx context.Context, payload any) err
 		return err
 	}
 
+	// A redelivered delivery step must not publish again once delivery has started.
+	if nStatus.DeliveryStarted() {
+		logger.WithField("status_id", nStatus.GetID()).Debug("delivery already started, skipping duplicate")
+		return nil
+	}
+
 	language, err := event.languageRepo.GetByID(ctx, n.LanguageID)
 	if err != nil {
 		logger.WithError(err).WithField("language_id", n.LanguageID).Warn("could not get language")

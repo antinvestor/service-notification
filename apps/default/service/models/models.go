@@ -309,23 +309,66 @@ func (model *NotificationStatus) isFinal() bool {
 	return s == commonv1.STATUS_SUCCESSFUL || s == commonv1.STATUS_FAILED
 }
 
+// DeliveryStarted reports whether the send was handed to its route: in process, or final.
+func (model *NotificationStatus) DeliveryStarted() bool {
+	return commonv1.STATUS(model.Status) == commonv1.STATUS_IN_PROCESS || model.isFinal()
+}
+
+// StatusExtraProviderTime is the status extra holding the provider's event time
+// (RFC 3339), when an integration reports one. It orders conflicting final statuses.
+const StatusExtraProviderTime = "provider_time"
+
 // Supersedes reports whether model may replace current as a notification's status. Status
 // events are redelivered and processed concurrently, so they arrive in any order; the
-// notification must keep the furthest status reached. A final status (successful or
-// failed) always applies, since delivery reports can overturn each other; nothing else
-// replaces a final status; otherwise the status, then the state, must not move backwards.
+// notification must keep the furthest status reached and settle the same way whatever
+// the arrival order:
+//
+//   - The same status (a redelivery) always applies.
+//   - A final status (successful or failed) replaces any non-final one; nothing
+//     non-final replaces a final one.
+//   - Between final statuses, SUCCESSFUL wins over FAILED: a late failure report does
+//     not undo a delivery. FAILED replaces SUCCESSFUL only when both carry a provider
+//     event time (StatusExtraProviderTime) and the failure's is later. Repeated
+//     reports of the same outcome apply.
+//   - Otherwise status, then state, must not move backwards.
 func (model *NotificationStatus) Supersedes(current *NotificationStatus) bool {
-	if current == nil || current.GetID() == model.GetID() || model.isFinal() {
+	if current == nil || current.GetID() == model.GetID() {
 		return true
 	}
-	if current.isFinal() {
-		return false
+	if model.isFinal() || current.isFinal() {
+		return model.supersedesFinal(current)
 	}
 	next, cur := statusProgress[commonv1.STATUS(model.Status)], statusProgress[commonv1.STATUS(current.Status)]
 	if next != cur {
 		return next > cur
 	}
 	return model.State >= current.State
+}
+
+func (model *NotificationStatus) supersedesFinal(current *NotificationStatus) bool {
+	switch {
+	case !model.isFinal():
+		return false
+	case !current.isFinal():
+		return true
+	case model.Status == current.Status:
+		return true
+	case commonv1.STATUS(model.Status) == commonv1.STATUS_SUCCESSFUL:
+		return true
+	default: // FAILED over SUCCESSFUL
+		failedAt, okFailed := model.providerTime()
+		succeededAt, okSucceeded := current.providerTime()
+		return okFailed && okSucceeded && failedAt.After(succeededAt)
+	}
+}
+
+func (model *NotificationStatus) providerTime() (time.Time, bool) {
+	raw := model.Extra.GetString(StatusExtraProviderTime)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(time.RFC3339Nano, raw)
+	return at, err == nil
 }
 
 func (model *NotificationStatus) ToAPI() *commonv1.StatusResponse {

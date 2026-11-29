@@ -81,9 +81,15 @@ func (e *NotificationStatusSave) Execute(ctx context.Context, payload any) error
 		recordStatusMetrics(ctx, n, nStatus)
 	}
 
-	// Runs on redelivery too: if the first attempt persisted the status but failed to emit
-	// the fallback, the retry must still schedule it. The child's deterministic id keeps
-	// this idempotent.
+	// Only a failure that became the notification's status falls back; one that arrived
+	// after a delivery (see NotificationStatus.Supersedes) changes nothing. This runs on
+	// redelivery too: if the first attempt persisted the status but failed to emit the
+	// fallback, the retry still schedules it. The child's deterministic id and the save
+	// handler's routing claim keep the fallback to one send.
+	if n.StatusID != nStatus.ID {
+		logger.Debug("event handler completed successfully")
+		return nil
+	}
 	if err = e.scheduleFallback(ctx, logger, n, nStatus); err != nil {
 		return err
 	}
@@ -117,7 +123,7 @@ func (e *NotificationStatusSave) applyStatus(ctx context.Context, logger *util.L
 
 		var columns []string
 		applies := nStatus.Supersedes(current)
-		if applies {
+		if applies && n.StatusID != nStatus.ID {
 			n.StatusID = nStatus.ID
 			n.State = nStatus.State
 			columns = append(columns, "status_id", "state")
