@@ -4,17 +4,18 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
-	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"buf.build/gen/go/antinvestor/profile/connectrpc/go/v2/profile/v1/profilev1connect"
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
 	"buf.build/gen/go/antinvestor/settingz/connectrpc/go/v2/settings/v1/settingsv1connect"
 	"github.com/antinvestor/service-notification/apps/integrations/emailsmtp/config"
+	"github.com/antinvestor/service-notification/pkg/apperrors"
 	"github.com/antinvestor/service-notification/pkg/constants"
 	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/util"
@@ -232,60 +233,89 @@ func (ms *Client) Send(ctx context.Context, credentials map[string]string, notif
 		return fmt.Errorf("email body is empty: provide either text or html content")
 	}
 
+	attachments := attachmentsFor(ctx, notification, sender, recipient)
+
+	email := outboundEmail{
+		messageID:   notification.GetId(),
+		from:        sender.GetDetail(),
+		to:          recipient.GetDetail(),
+		subject:     notificationSubject,
+		text:        textBody,
+		html:        htmlBody,
+		attachments: attachments,
+	}
+	// Validate the message before taking a connection.
+	if _, err = buildMessage(email); err != nil {
+		return err
+	}
+
 	conn, err := ms.getConnectedClient(ctx, credentials)
 	if err != nil {
 		return err
 	}
 
-	err = ms.sendEmailWithRetry(ctx, credentials, conn, notification.GetId(), sender, recipient, notificationSubject, textBody, htmlBody)
-	if err != nil {
-		return err
-	}
-	return nil
+	return ms.sendEmailWithRetry(ctx, credentials, conn, email)
 }
 
-func (ms *Client) sendEmailWithRetry(ctx context.Context, credentials map[string]string, conn *connectedClient, messageID string, sender, recipient *commonv1.ContactLink, subject, textBody, htmlBody string) error {
+// mailboxFull is the enhanced status of a full mailbox (RFC 3463): reported with a 5xx
+// code by many servers, it clears once the recipient makes room.
+const mailboxFull = "5.2.2"
+
+// classifySendError marks SMTP replies that reject the message or its recipient for good
+// (5xx, other than a full mailbox) as permanent failures. Temporary (4xx), connection and
+// protocol errors stay retriable.
+func classifySendError(err error) error {
+	if !isPermanentRejection(err) {
+		return err
+	}
+	return apperrors.ErrInvalidInput.Extend(err.Error())
+}
+
+func isPermanentRejection(err error) bool {
+	var sendErr *mail.SendError
+	return errors.As(err, &sendErr) && !sendErr.IsTemp() && sendErr.ErrorCode() >= 500 &&
+		sendErr.EnhancedStatusCode() != mailboxFull
+}
+
+// sendEmailWithRetry sends the email, and when that fails other than permanently sends
+// it once more on a new connection. Each attempt builds its own message: a failed write
+// can leave a message's attachment readers part-way through, which would send them
+// truncated.
+func (ms *Client) sendEmailWithRetry(ctx context.Context, credentials map[string]string, conn *connectedClient, email outboundEmail) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 
-	msg := mail.NewMsg()
-
-	if sender != nil && sender.GetDetail() != "" {
-		if err := msg.From(sender.GetDetail()); err != nil {
-			return err
-		}
-	}
-	if err := msg.To(recipient.GetDetail()); err != nil {
+	msg, err := buildMessage(email)
+	if err != nil {
 		return err
 	}
 
-	msg.SetGenHeader("X-PM-Metadata-notification-id", messageID)
-	msg.Subject(subject)
-
-	if textBody != "" {
-		msg.SetBodyString(mail.TypeTextPlain, textBody)
-	}
-	if htmlBody != "" {
-		msg.AddAlternativeString(mail.TypeTextHTML, htmlBody)
+	err = conn.client.Send(msg)
+	if err == nil {
+		return nil
 	}
 
-	err := conn.client.Send(msg)
+	partitionID := credentials[constants.PartitionIDHeaderName]
+	ms.connMap.Delete(partitionID)
+	_ = conn.client.Close()
+
+	if isPermanentRejection(err) {
+		return classifySendError(err)
+	}
+
+	newConn, dialErr := ms.getConnectedClient(ctx, credentials)
+	if dialErr != nil {
+		return fmt.Errorf("send failed and reconnect failed: %w (original: %v)", dialErr, err)
+	}
+
+	newConn.mu.Lock()
+	defer newConn.mu.Unlock()
+	retryMsg, err := buildMessage(email)
 	if err != nil {
-		partitionID := credentials[constants.PartitionIDHeaderName]
-		ms.connMap.Delete(partitionID)
-		_ = conn.client.Close()
-
-		newConn, dialErr := ms.getConnectedClient(ctx, credentials)
-		if dialErr != nil {
-			return fmt.Errorf("send failed and reconnect failed: %w (original: %v)", dialErr, err)
-		}
-
-		newConn.mu.Lock()
-		defer newConn.mu.Unlock()
-		if retryErr := newConn.client.Send(msg); retryErr != nil {
-			return fmt.Errorf("send failed after retry: %w", retryErr)
-		}
+		return err
 	}
-
+	if retryErr := newConn.client.Send(retryMsg); retryErr != nil {
+		return classifySendError(fmt.Errorf("send failed after retry: %w", retryErr))
+	}
 	return nil
 }

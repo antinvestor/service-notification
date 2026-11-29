@@ -17,7 +17,7 @@ func Migrate(ctx context.Context, dbManager datastore.Manager, migrationPath str
 		return errors.New("datastore pool is not initialised")
 	}
 
-	if err := addRoutingMarkerColumns(ctx, dbPool); err != nil {
+	if err := addNotificationColumns(ctx, dbPool); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 
@@ -33,14 +33,15 @@ func Migrate(ctx context.Context, dbManager datastore.Manager, migrationPath str
 	return nil
 }
 
-// addRoutingMarkerColumns adds the routing marker columns of an existing notifications
-// table under a lock timeout, before AutoMigrate would add them with an ALTER that waits
-// for its lock without bound and queues live readers and writers behind it. On a busy
-// table the setup Job fails fast and retries. A fresh database has no table yet;
-// AutoMigrate creates it with the columns.
-func addRoutingMarkerColumns(ctx context.Context, dbPool pool.Pool) error {
+// addNotificationColumns adds the columns introduced after the notifications table
+// (the routing markers, attachments_trusted) to an existing table under a lock timeout,
+// before AutoMigrate would add them with an ALTER that waits for its lock without bound
+// and queues live readers and writers behind it. On a busy table the setup Job fails
+// fast and retries. A fresh database has no table yet; AutoMigrate creates it with the
+// columns.
+func addNotificationColumns(ctx context.Context, dbPool pool.Pool) error {
 	// A system principal, as secure tenancy modes refuse a connection without claims.
-	db := dbPool.DB(SystemScope(ctx, "routing marker columns"), false)
+	db := dbPool.DB(SystemScope(ctx, "notification columns"), false)
 	if db == nil {
 		return errors.New("datastore has no writable connection")
 	}
@@ -58,9 +59,10 @@ func addRoutingMarkerColumns(ctx context.Context, dbPool pool.Pool) error {
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routed_at timestamptz",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_attempts bigint NOT NULL DEFAULT 0",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_claimed boolean NOT NULL DEFAULT false",
+			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS attachments_trusted boolean NOT NULL DEFAULT false",
 		} {
 			if err := tx.Exec(stmt).Error; err != nil {
-				return fmt.Errorf("adding routing marker columns: %w", err)
+				return fmt.Errorf("adding notification columns: %w", err)
 			}
 		}
 		return nil

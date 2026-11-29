@@ -7,6 +7,7 @@ import (
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
+	"github.com/antinvestor/service-notification/pkg/attachment"
 	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/rs/xid"
@@ -155,6 +156,10 @@ type Notification struct {
 	StatusID string `gorm:"type:varchar(50)"`
 	Priority int32
 
+	// AttachmentsTrusted records that the caller was trusted to send attachments (the
+	// "ics" calendar): an internal or service caller. Set by the server at Send only.
+	AttachmentsTrusted bool `gorm:"not null;default:false"`
+
 	// Routing markers, written only by the server (never from client input).
 	// RoutingClaimedAt is when routing was last claimed (save, Release or sweeper), nil
 	// once a claim is given back; RoutingClaimed records that routing was ever claimed
@@ -233,6 +238,12 @@ func (model *Notification) ToAPI(status *NotificationStatus, language *Language,
 		for key, val := range message {
 			extra[key] = val
 		}
+	}
+
+	// Set after the template parts, so no template content can claim the mark.
+	delete(extra, attachment.ExtraKeyTrusted)
+	if model.AttachmentsTrusted {
+		extra[attachment.ExtraKeyTrusted] = "true"
 	}
 
 	languageCode := ""

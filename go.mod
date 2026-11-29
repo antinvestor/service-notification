@@ -17,7 +17,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/gorilla/mux v1.8.1
 	github.com/linxGnu/gosmpp v0.3.1
-	github.com/pitabwire/frame/v3 v3.0.2
+	github.com/pitabwire/frame/v3 v3.0.3
 	github.com/pitabwire/util v0.9.1
 	github.com/rs/xid v1.6.0
 	github.com/stretchr/testify v1.12.1
