@@ -58,7 +58,7 @@ func (s *SaveOrderingSuite) createRepos(t *testing.T, depOpts *definition.Depend
 	cfg.DatabaseReplicaURL = []string{testDS.String()}
 
 	ctx, svc := frame.NewServiceWithContext(ctx, frame.WithConfig(&cfg), frame.WithDatastore(), frametests.WithNoopDriver())
-	t.Cleanup(func() { svc.Stop(context.Background()) })
+	t.Cleanup(func() { internaltests.StopWhenIdle(svc) })
 	svc.Init(ctx)
 	dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 

@@ -21,9 +21,13 @@ func Migrate(ctx context.Context, dbManager datastore.Manager, migrationPath str
 		return err
 	}
 
-	return dbManager.Migrate(ctx, dbPool, migrationPath,
+	if err := dbManager.Migrate(ctx, dbPool, migrationPath,
 		&models.Route{}, &models.Language{}, &models.Template{},
-		&models.TemplateData{}, &models.Notification{}, &models.NotificationStatus{})
+		&models.TemplateData{}, &models.Notification{}, &models.NotificationStatus{}); err != nil {
+		return err
+	}
+
+	return finishRoutingMarkers(ctx, dbPool)
 }
 
 // addRoutingMarkerColumns adds the routing marker columns of an existing notifications
@@ -48,7 +52,7 @@ func addRoutingMarkerColumns(ctx context.Context, dbPool pool.Pool) error {
 			"SET LOCAL lock_timeout = '10s'",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_claimed_at timestamptz",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routed_at timestamptz",
-			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_attempts integer NOT NULL DEFAULT 0",
+			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_attempts bigint NOT NULL DEFAULT 0",
 		} {
 			if err := tx.Exec(stmt).Error; err != nil {
 				return fmt.Errorf("adding routing marker columns: %w", err)
@@ -56,4 +60,93 @@ func addRoutingMarkerColumns(ctx context.Context, dbPool pool.Pool) error {
 		}
 		return nil
 	})
+}
+
+const (
+	routingPendingIndex  = "idx_notifications_routing_pending"
+	routingBackfillBatch = 1000
+)
+
+// finishRoutingMarkers backfills routed_at for notifications that got past routing
+// before the markers existed, then builds the sweeper's index. Both run outside the
+// migration transaction while the service keeps running: the backfill in short
+// batches (each its own transaction, under a lock timeout, walking ids in order), the
+// index with CREATE INDEX CONCURRENTLY. A valid index means both are done, so later
+// runs return at once; after an interrupted run the backfill resumes (it only touches
+// rows still unmarked) and an invalid index left by an interrupted build is rebuilt.
+//
+// A row counts as routed from its current status: delivery started or ended
+// (IN_PROCESS, FAILED, SUCCESSFUL), or the routing step's "routed_for_queue" status.
+// Not route_id or state: Release sets ACTIVE before routing runs, and inbound sends
+// carry their route id from the client, so those rows still have a routing step to run.
+func finishRoutingMarkers(ctx context.Context, dbPool pool.Pool) error {
+	ctx = SystemScope(ctx, "routing marker backfill")
+	db := dbPool.DB(ctx, false)
+	if db == nil {
+		return errors.New("datastore has no writable connection")
+	}
+
+	valid, exists, err := indexState(db, routingPendingIndex)
+	if err != nil || valid {
+		return err
+	}
+
+	if err = backfillRoutedAt(db); err != nil {
+		return err
+	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	// CONCURRENTLY cannot run inside a transaction, so these go straight to the driver.
+	if exists {
+		if _, err = sqlDB.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+routingPendingIndex); err != nil {
+			return fmt.Errorf("dropping invalid %s: %w", routingPendingIndex, err)
+		}
+	}
+	_, err = sqlDB.ExecContext(ctx, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+routingPendingIndex+
+		" ON notifications (released_at) WHERE released_at IS NOT NULL AND routed_at IS NULL AND deleted_at IS NULL")
+	if err != nil {
+		return fmt.Errorf("creating %s: %w", routingPendingIndex, err)
+	}
+	return nil
+}
+
+func indexState(db *gorm.DB, name string) (valid, exists bool, err error) {
+	var states []bool
+	err = db.Raw(`SELECT i.indisvalid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.relname = ?`,
+		name).Scan(&states).Error
+	if err != nil || len(states) == 0 {
+		return false, false, err
+	}
+	return states[0], true, nil
+}
+
+func backfillRoutedAt(db *gorm.DB) error {
+	last := ""
+	for {
+		var ids []string
+		if err := db.Raw(`SELECT id FROM notifications WHERE id > ? ORDER BY id LIMIT ?`,
+			last, routingBackfillBatch).Scan(&ids).Error; err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec("SET LOCAL lock_timeout = '5s'").Error; err != nil {
+				return err
+			}
+			return tx.Exec(`UPDATE notifications n SET routed_at = n.modified_at
+				FROM notification_statuses s
+				WHERE n.id IN ? AND n.routed_at IS NULL AND s.id = n.status_id
+				  AND (s.status IN ? OR s.extra ->> 'step' = ?)`,
+				ids, deliveryStartedStatuses, StepRoutedForQueue).Error
+		})
+		if err != nil {
+			return fmt.Errorf("backfilling routed_at after %q: %w", last, err)
+		}
+		last = ids[len(ids)-1]
+	}
 }

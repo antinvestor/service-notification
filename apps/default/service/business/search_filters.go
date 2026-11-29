@@ -39,7 +39,7 @@ const payloadKeyPrefix = "payload."
 var payloadKeyRE = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,64}$`)
 
 // payloadFilterClause is the AND filter for payload keys.
-const payloadFilterClause = "payload @> ?::jsonb"
+const payloadFilterClause = "payload @> ?"
 
 const searchableClause = "searchable @@ websearch_to_tsquery('english', ?)"
 

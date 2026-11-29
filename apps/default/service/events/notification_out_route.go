@@ -230,7 +230,7 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 		// Undo our mark so the redelivered step (or the sweeper, the claim still stands)
 		// routes it; otherwise the notification would be marked routed but never sent.
 		if unmarkErr := event.notificationRepo.UnmarkRouted(ctx, n.GetID(), marker); unmarkErr != nil {
-			logger.WithError(unmarkErr).Error("could not undo the routed mark; notification needs Release")
+			logger.WithError(unmarkErr).Error("NOT DELIVERED: the delivery step could not be emitted and the routed mark could not be undone; neither redelivery, the sweeper nor Release will send it, so it must be resent")
 		}
 		return err
 	}

@@ -134,11 +134,10 @@ func (e *NotificationInQueue) Execute(ctx context.Context, payload any) error {
 
 	nStatus.GenID(ctx)
 
-	// Queue out notification status for further processing
-	err = e.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
-	if err != nil {
-		logger.WithError(err).Error("could not emit status save event")
-		return err
+	// The message is already published. Failing here would redeliver this step and
+	// publish it again, so a lost status is logged, not retried (as in out.queue).
+	if err = e.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus); err != nil {
+		logger.WithError(err).Error("published, but could not emit the in-process status")
 	}
 
 	logger.Debug("event handler completed successfully")

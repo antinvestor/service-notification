@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/frametests/deps/testpostgres"
@@ -170,7 +171,9 @@ func (d *dependency) migrateContainer(
 				FileMode:          definition.ContainerFileMode,
 			},
 		},
-		WaitingFor: wait.ForExit(),
+		// Bounded: keto's migrate retries a database it cannot reach forever, which used
+		// to hang the whole test binary until go test's own timeout.
+		WaitingFor: wait.ForExit().WithExitTimeout(2 * time.Minute),
 	}
 
 	d.Configure(ctx, ntwk, &containerRequest)
@@ -183,8 +186,12 @@ func (d *dependency) migrateContainer(
 		return fmt.Errorf("failed to start keto migration container: %w", err)
 	}
 
+	state, stateErr := ketoContainer.State(ctx)
 	if err = ketoContainer.Terminate(ctx); err != nil {
 		return fmt.Errorf("failed to terminate keto migration container: %w", err)
+	}
+	if stateErr == nil && state.ExitCode != 0 {
+		return fmt.Errorf("keto migration exited with code %d", state.ExitCode)
 	}
 	return nil
 }

@@ -252,3 +252,116 @@ func TestValidateRoutingTiming(t *testing.T) {
 }
 
 var _ = data.JSONMap{}
+
+// Adding the marker columns to a table with rows must not rewrite it: a type change
+// after the add (int vs bigint) would rewrite the table under ACCESS EXCLUSIVE.
+func (s *SaveOrderingSuite) Test_MigrationDoesNotRewriteTable() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, repos := s.createRepos(t, dep)
+		db := repos.notifications.Pool().DB(ctx, false)
+		for range 20 {
+			require.NoError(t, repos.notifications.Create(ctx, released(outboundNotification(ctx))))
+		}
+		require.NoError(t, db.Exec(`DROP INDEX IF EXISTS idx_notifications_routing_pending`).Error)
+		require.NoError(t, db.Exec(`ALTER TABLE notifications DROP COLUMN routing_claimed_at, DROP COLUMN routed_at, DROP COLUMN routing_attempts`).Error)
+		require.NoError(t, db.Exec(`DELETE FROM migrations WHERE name LIKE '%routing_markers%'`).Error)
+
+		var before, after int64
+		require.NoError(t, db.Raw(`SELECT pg_relation_filenode('notifications')`).Scan(&before).Error)
+		require.NoError(t, repos.migrate())
+		require.NoError(t, db.Raw(`SELECT pg_relation_filenode('notifications')`).Scan(&after).Error)
+		require.Equal(t, before, after, "the migration rewrote the notifications table")
+
+		var dataType string
+		require.NoError(t, db.Raw(`SELECT data_type FROM information_schema.columns
+			WHERE table_name = 'notifications' AND column_name = 'routing_attempts'`).Scan(&dataType).Error)
+		require.Equal(t, "bigint", dataType)
+	})
+}
+
+// The marker backfill runs in short batches outside the migration transaction and the
+// sweeper index is built concurrently; both are safe to re-run, including after an
+// interrupted index build left an invalid index behind.
+func (s *SaveOrderingSuite) Test_MigrationBackfillIsBatchedAndRerunnable() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, repos := s.createRepos(t, dep)
+		db := repos.notifications.Pool().DB(ctx, false)
+
+		// 2,500 legacy rows already delivered, more than one batch.
+		require.NoError(t, db.Exec(`INSERT INTO notification_statuses (id, tenant_id, partition_id, created_at, modified_at, version, notification_id, status, state)
+			SELECT 's' || g, ?, ?, now(), now(), 1, 'n' || g, 4, 2 FROM generate_series(1, 2500) g`, seededTenantID, seededPartitionID).Error)
+		require.NoError(t, db.Exec(`INSERT INTO notifications (id, tenant_id, partition_id, created_at, modified_at, version, state, released_at, out_bound, status_id)
+			SELECT 'n' || g, ?, ?, now(), now(), 1, 2, now(), true, 's' || g FROM generate_series(1, 2500) g`, seededTenantID, seededPartitionID).Error)
+		require.NoError(t, db.Exec(`UPDATE notifications SET routed_at = NULL`).Error)
+
+		// An earlier run was interrupted while building the index concurrently.
+		require.NoError(t, db.Exec(`UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_notifications_routing_pending'::regclass`).Error)
+		require.NoError(t, db.Exec(`DELETE FROM migrations WHERE name LIKE '%routing_markers%'`).Error)
+
+		require.NoError(t, repos.migrate())
+		require.NoError(t, repos.migrate(), "re-running is a no-op")
+
+		var unrouted int64
+		require.NoError(t, db.Raw(`SELECT count(*) FROM notifications WHERE id LIKE 'n%' AND routed_at IS NULL`).Scan(&unrouted).Error)
+		require.Zero(t, unrouted, "every delivered legacy row is marked routed")
+
+		var valid bool
+		require.NoError(t, db.Raw(`SELECT indisvalid FROM pg_index WHERE indexrelid = 'idx_notifications_routing_pending'::regclass`).Scan(&valid).Error)
+		require.True(t, valid, "an invalid index is rebuilt")
+	})
+}
+
+// failOnID fails routing emits for one notification only.
+type failOnID struct {
+	recordingEvents
+	id string
+}
+
+func (f *failOnID) Emit(ctx context.Context, name string, payload any) error {
+	if id, ok := payload.(string); ok && id == f.id {
+		return errors.New("queue unavailable")
+	}
+	return f.recordingEvents.Emit(ctx, name, payload)
+}
+
+// One row that cannot be routed does not stop the sweep of the others.
+func (s *SaveOrderingSuite) Test_SweepContinuesPastRowErrors() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, repos := s.createRepos(t, dep)
+		var ids []string
+		for range 3 {
+			n := released(outboundNotification(ctx))
+			crashAfterClaim(ctx, t, repos, n)
+			backdate(ctx, t, repos, n.GetID(), DefaultRoutingClaimTimeout+time.Minute)
+			ids = append(ids, n.GetID())
+		}
+		rec := &failOnID{id: ids[0]}
+		routed, err := NewRoutingSweeper(rec, repos.notifications, DefaultRoutingClaimTimeout).Sweep(ctx)
+		require.Error(t, err, "the failing row is reported")
+		require.Equal(t, 2, routed, "the other rows are still routed")
+	})
+}
+
+// A notification still unrouted when it ages out of the sweep window is failed, not left
+// unrouted forever (a backlog of more than one batch per sweep can push rows past the
+// window). Rows the new code never touched (legacy) are left alone.
+func (s *SaveOrderingSuite) Test_SweepFailsRowsPastTheWindow() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, repos := s.createRepos(t, dep)
+		attempted := released(outboundNotification(ctx))
+		crashAfterClaim(ctx, t, repos, attempted)
+		backdate(ctx, t, repos, attempted.GetID(), DefaultRoutingSweepMaxAge+time.Hour)
+		legacy := released(outboundNotification(ctx))
+		require.NoError(t, repos.notifications.Create(ctx, legacy))
+		backdate(ctx, t, repos, legacy.GetID(), DefaultRoutingSweepMaxAge+time.Hour)
+
+		rec := &recordingEvents{}
+		_, err := NewRoutingSweeper(rec, repos.notifications, DefaultRoutingClaimTimeout).Sweep(ctx)
+		require.NoError(t, err)
+		statuses := rec.statuses()
+		require.Len(t, statuses, 1)
+		require.Equal(t, attempted.GetID(), statuses[0].NotificationID)
+		require.Equal(t, "routing", statuses[0].Extra.GetString("step"))
+		require.Zero(t, countID(rec, legacy.GetID()))
+	})
+}

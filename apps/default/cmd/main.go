@@ -55,6 +55,9 @@ func main() {
 	ctx, svc := frame.NewServiceWithContext(
 		tmpCtx,
 		frame.WithConfig(&cfg),
+		// The sweeper, template recognition and the routing marker backfill act on every
+		// partition through this system principal (repository.SystemScope).
+		frame.WithSystemPrincipalAllowGlobal(repository.SystemPrincipalService),
 		frame.WithDatastore(),
 	)
 

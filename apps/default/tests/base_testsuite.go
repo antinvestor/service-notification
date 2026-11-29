@@ -142,7 +142,7 @@ func (bs *BaseTestSuite) createService(
 		frame.WithConfig(&cfg),
 		frame.WithDatastore(),
 		frametests.WithNoopDriver())
-	t.Cleanup(func() { svc.Stop(context.Background()) })
+	t.Cleanup(func() { internaltests.StopWhenIdle(svc) })
 
 	profileCli, tenancyCli := NewPeerClients(t)
 
@@ -231,7 +231,7 @@ func (bs *BaseTestSuite) restrictedDS(t *testing.T, ownerDS data.DSN) (data.DSN,
 	cfg.DatabaseReplicaURL = []string{ownerDS.String()}
 
 	ctx, owner := frame.NewServiceWithContext(ctx, frame.WithConfig(&cfg), frame.WithDatastore(), frametests.WithNoopDriver())
-	t.Cleanup(func() { owner.Stop(context.Background()) })
+	t.Cleanup(func() { internaltests.StopWhenIdle(owner) })
 	owner.Init(ctx)
 	require.NoError(t, repository.Migrate(ctx, owner.DatastoreManager(), "../../migrations/0001"))
 	require.NoError(t, owner.Run(ctx, ""))

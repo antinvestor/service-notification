@@ -57,7 +57,7 @@ func (s *NotificationOutQueueTestSuite) createService(t *testing.T, depOpts *def
 		frame.WithConfig(&cfg),
 		frame.WithDatastore(),
 		frametests.WithNoopDriver())
-	t.Cleanup(func() { svc.Stop(context.Background()) })
+	t.Cleanup(func() { internaltests.StopWhenIdle(svc) })
 
 	workMan := svc.WorkManager()
 	dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)

@@ -45,6 +45,9 @@ type NotificationRepository interface {
 	// claimed or was claimed longer than staleAfter ago, released within maxAge, in every
 	// partition.
 	ListRoutingStuck(ctx context.Context, staleAfter, maxAge time.Duration, limit int) ([]*models.Notification, error)
+	// ListRoutingExpired returns notifications this version tried to route (attempts > 0)
+	// that are still unrouted after maxAge, in every partition.
+	ListRoutingExpired(ctx context.Context, maxAge time.Duration, limit int) ([]*models.Notification, error)
 }
 
 type notificationRepository struct {
@@ -161,10 +164,43 @@ func (repo *notificationRepository) SetColumns(ctx context.Context, id string, c
 func (repo *notificationRepository) ListRoutingStuck(ctx context.Context, staleAfter, maxAge time.Duration,
 	limit int) ([]*models.Notification, error) {
 	var stuck []*models.Notification
-	err := RoutingStuckQuery(repo.Pool().DB(tenancy.WithSkipEnforcement(ctx), true), time.Now(), staleAfter, maxAge, limit).
+	err := RoutingStuckQuery(repo.Pool().DB(SystemScope(ctx, "routing sweep"), true), time.Now(), staleAfter, maxAge, limit).
 		Find(&stuck).Error
 	return stuck, err
 }
+
+// SystemPrincipalService is the service name of this service's system principal. It is
+// allow-listed for match-all access (frame.WithSystemPrincipalAllowGlobal) so the
+// sweeper, template recognition and the backfill keep working in secure tenancy modes.
+const SystemPrincipalService = "service-notification"
+
+// SystemScope elevates ctx to read and write every partition, for process-local work
+// that is not on behalf of a caller (the routing sweeper, recognising templates by
+// name, migrations). It uses frame's system principal rather than a bare Skip, which
+// secure tenancy modes reject.
+func SystemScope(ctx context.Context, reason string) context.Context {
+	return tenancy.WithSystemPrincipal(ctx, tenancy.SystemPrincipal{
+		ServiceName: SystemPrincipalService,
+		Reason:      reason,
+		AllowGlobal: true,
+	})
+}
+
+func (repo *notificationRepository) ListRoutingExpired(ctx context.Context, maxAge time.Duration,
+	limit int) ([]*models.Notification, error) {
+	var expired []*models.Notification
+	err := repo.Pool().DB(SystemScope(ctx, "routing sweep"), true).Model(&models.Notification{}).
+		Where("released_at IS NOT NULL AND routed_at IS NULL AND released_at <= ? AND routing_attempts > 0",
+			time.Now().Add(-maxAge)).
+		Where(deliveryNotStartedClause, deliveryStartedStatuses, StepRoutedForQueue).
+		Order("released_at ASC").Limit(limit).Find(&expired).Error
+	return expired, err
+}
+
+// deliveryNotStartedClause excludes notifications routed by a pod without the markers
+// (rolling deploy): their status shows delivery started.
+const deliveryNotStartedClause = "NOT EXISTS (SELECT 1 FROM notification_statuses s WHERE s.id = notifications.status_id AND " +
+	"(s.status IN ? OR s.extra->>'step' = ?))"
 
 // StepRoutedForQueue is the status step a routing step records once it routed.
 const StepRoutedForQueue = "routed_for_queue"
@@ -181,8 +217,6 @@ func RoutingStuckQuery(db *gorm.DB, now time.Time, staleAfter, maxAge time.Durat
 		Where("released_at IS NOT NULL AND routed_at IS NULL AND released_at > ? AND released_at < ?",
 			now.Add(-maxAge), stale).
 		Where("(routing_claimed_at IS NULL OR routing_claimed_at < ?)", stale).
-		// Routed by a pod without the markers (rolling deploy): delivery already started.
-		Where("NOT EXISTS (SELECT 1 FROM notification_statuses s WHERE s.id = notifications.status_id AND "+
-			"(s.status IN ? OR s.extra->>'step' = ?))", deliveryStartedStatuses, StepRoutedForQueue).
+		Where(deliveryNotStartedClause, deliveryStartedStatuses, StepRoutedForQueue).
 		Order("released_at ASC").Limit(limit)
 }

@@ -56,7 +56,7 @@ func (s *RoutePublishSuite) createEnv(t *testing.T, depOpts *definition.Dependen
 	cfg.DatabaseReplicaURL = []string{testDS.String()}
 
 	ctx, svc := frame.NewServiceWithContext(ctx, frame.WithConfig(&cfg), frame.WithDatastore(), frametests.WithNoopDriver())
-	t.Cleanup(func() { svc.Stop(context.Background()) })
+	t.Cleanup(func() { internaltests.StopWhenIdle(svc) })
 	svc.Init(ctx)
 	dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 	require.NoError(t, repository.Migrate(ctx, svc.DatastoreManager(), "../../migrations/0001"))
@@ -207,5 +207,32 @@ func (s *RoutePublishSuite) Test_UninitialisableRouteFailsAfterBoundedAttempts()
 		require.Equal(t, int32(commonv1.STATUS_FAILED), statuses[0].Status)
 		require.Equal(t, "load_route", statuses[0].Extra["step"])
 		require.Contains(t, statuses[0].Extra["error"], route.ID)
+	})
+}
+
+// After a successful publish, a failed in-process status emit is logged, not redelivered:
+// redelivering would publish the message again.
+func (s *RoutePublishSuite) Test_InQueueDoesNotRepublishAfterStatusEmitFailure() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, env := s.createEnv(t, dep)
+		topic := "mem://route-sink-" + util.RandomAlphaNumericString(8)
+		route := &models.Route{Name: "sink", Mode: models.RouteModeReceive, RouteType: models.RouteTypeSMSForm, Uri: topic}
+		route.GenID(ctx)
+		route.TenantID, route.PartitionID = seededTenantID, seededPartitionID
+		require.NoError(t, env.routes.Create(ctx, route))
+		sink := &sinkWorker{}
+		require.NoError(t, env.qMan.AddPublisher(ctx, "sink-owner-"+route.ID, topic))
+		require.NoError(t, env.qMan.AddSubscriber(ctx, "sink-"+route.ID, topic, sink))
+
+		n := &models.Notification{RouteID: route.ID, RecipientContactID: "c-1", Message: "hi"}
+		n.GenID(ctx)
+		n.TenantID, n.PartitionID = seededTenantID, seededPartitionID
+		require.NoError(t, env.notifications.Create(ctx, n))
+
+		f := &failOn{name: NotificationStatusSaveEvent, n: 1}
+		handler := NewNotificationInQueue(ctx, env.qMan, f, env.notifications, env.languages, env.routes, nil, nil)
+		id := n.GetID()
+		require.NoError(t, handler.Execute(ctx, &id), "the publish happened; nothing to redeliver")
+		require.Eventually(t, func() bool { return sink.count() == 1 }, 5*time.Second, 50*time.Millisecond)
 	})
 }

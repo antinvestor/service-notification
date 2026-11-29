@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -64,46 +65,71 @@ func NewRoutingSweeper(eventMan events.Manager, repo repository.NotificationRepo
 	return s
 }
 
-// Sweep routes one batch of stuck notifications and reports how many it routed.
+// Sweep fails notifications whose routing outlived the sweep window, then routes one
+// batch of stuck ones. A row that fails does not stop the others; the errors are
+// returned together. It reports how many notifications it routed.
 func (s *RoutingSweeper) Sweep(ctx context.Context) (int, error) {
+	var errs []error
+
+	expired, err := s.repo.ListRoutingExpired(ctx, s.maxAge, routingSweepBatch)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, n := range expired {
+		if giveUpErr := s.giveUp(notificationContext(ctx, n), n); giveUpErr != nil {
+			errs = append(errs, fmt.Errorf("notification %s: %w", n.GetID(), giveUpErr))
+		}
+	}
+
 	stuck, err := s.repo.ListRoutingStuck(ctx, s.claimTimeout, s.maxAge, routingSweepBatch)
-	if err != nil || len(stuck) == 0 {
-		return 0, err
+	if err != nil {
+		return 0, errors.Join(append(errs, err)...)
 	}
 	priority := map[string]struct{}{}
-	if s.priorityTemplates != nil {
+	if s.priorityTemplates != nil && len(stuck) > 0 {
 		if priority, err = s.priorityTemplates(ctx); err != nil {
-			return 0, err
+			// Route on the shared queue rather than not at all.
+			errs = append(errs, err)
+			priority = map[string]struct{}{}
 		}
 	}
 
 	routed := 0
 	for _, n := range stuck {
-		nctx := notificationContext(ctx, n)
-		if _, ok := priority[n.TemplateID]; ok && n.TemplateID != "" {
-			nctx = WithPriorityLane(nctx)
-		}
-		if n.RoutingAttempts >= maxRoutingAttempts {
-			if err = s.giveUp(nctx, n); err != nil {
-				return routed, err
-			}
+		done, rowErr := s.sweepOne(ctx, n, priority)
+		if rowErr != nil {
+			errs = append(errs, fmt.Errorf("notification %s: %w", n.GetID(), rowErr))
 			continue
 		}
-		claimed, claimErr := s.repo.ClaimRouting(nctx, n.GetID(), s.claimTimeout)
-		if claimErr != nil {
-			return routed, claimErr
+		if done {
+			routed++
 		}
-		if !claimed {
-			continue
-		}
-		if emitErr := emitRouting(nctx, s.eventMan, n); emitErr != nil {
-			_ = s.repo.UnclaimRouting(nctx, n.GetID())
-			return routed, emitErr
-		}
-		util.Log(ctx).WithField("notification_id", n.GetID()).Warn("routed notification whose routing had lapsed")
-		routed++
 	}
-	return routed, nil
+	return routed, errors.Join(errs...)
+}
+
+// sweepOne routes, or gives up on, one stuck notification. It reports whether it routed.
+func (s *RoutingSweeper) sweepOne(ctx context.Context, n *models.Notification, priority map[string]struct{}) (bool, error) {
+	nctx := notificationContext(ctx, n)
+	// The sweeper cannot tell who sent a notification, so a priority-template send goes
+	// back on the priority lane whoever sent it. QueueOut only gives the lane to internal
+	// services; a user's priority-template send that got stuck gets it here.
+	if _, ok := priority[n.TemplateID]; ok && n.TemplateID != "" {
+		nctx = WithPriorityLane(nctx)
+	}
+	if n.RoutingAttempts >= maxRoutingAttempts {
+		return false, s.giveUp(nctx, n)
+	}
+	claimed, err := s.repo.ClaimRouting(nctx, n.GetID(), s.claimTimeout)
+	if err != nil || !claimed {
+		return false, err
+	}
+	if err = emitRouting(nctx, s.eventMan, n); err != nil {
+		_ = s.repo.UnclaimRouting(nctx, n.GetID())
+		return false, err
+	}
+	util.Log(ctx).WithField("notification_id", n.GetID()).Warn("routed notification whose routing had lapsed")
+	return true, nil
 }
 
 // giveUp fails a notification whose routing lapsed maxRoutingAttempts times. Marking it

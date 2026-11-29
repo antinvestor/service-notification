@@ -97,6 +97,39 @@ func (nb *notificationBusiness) usesPriorityLane(ctx context.Context, template s
 	return claims != nil && claims.IsInternalSystem()
 }
 
+// rerouteReleased routes a released notification that was never routed (the routing
+// emit was lost), through the same claim the save handler takes, so a routing still in
+// flight (claim within its timeout) is not doubled.
+func (nb *notificationBusiness) rerouteReleased(ctx context.Context, logger *util.LogEntry, n *models.Notification) error {
+	if routedBeforeMarkers(n) {
+		return nil
+	}
+	claimed, err := nb.notificationRepo.ClaimRouting(ctx, n.GetID(), nb.routingClaimTimeout)
+	if err != nil || !claimed {
+		return err
+	}
+	if err = nb.eventsMan.Emit(nb.routingContext(ctx, n), events.NotificationOutRouteEvent, n.GetID()); err != nil {
+		_ = nb.notificationRepo.UnclaimRouting(ctx, n.GetID())
+		logger.WithError(err).WithField("notification_id", n.GetID()).Warn("could not re-emit notification out route")
+		return err
+	}
+	logger.WithField("notification_id", n.GetID()).Info("re-routing released notification that was never dispatched")
+	return nil
+}
+
+// routedBeforeMarkers reports whether n was routed by a version without the routing
+// markers: it has a route but was never claimed. The marker backfill only recognises
+// such rows by a delivery status, so one whose last status was the release
+// (ACTIVE/QUEUED) or that has none keeps routed_at empty. Release keeps the guard it
+// had before the markers and leaves it alone.
+func routedBeforeMarkers(n *models.Notification) bool {
+	if n.RoutingClaimedAt != nil || n.RoutedAt != nil {
+		return false
+	}
+	state := commonv1.STATE(n.State)
+	return n.RouteID != "" || state == commonv1.STATE_ACTIVE || state == commonv1.STATE_INACTIVE
+}
+
 // routingContext puts the routing of n on the priority lane when the caller is an
 // internal service and n uses a priority template, as QueueOut does.
 func (nb *notificationBusiness) routingContext(ctx context.Context, n *models.Notification) context.Context {
@@ -344,20 +377,8 @@ func (nb *notificationBusiness) Release(ctx context.Context, releaseReq *notific
 					releasedStatusIDs = append(releasedStatusIDs, n.StatusID)
 				}
 
-				// Released but never routed (the routing emit was lost): route it, through
-				// the same claim the save handler takes, so a routing still in flight (claim
-				// within its lease) is not doubled.
-				claimed, claimErr := nb.notificationRepo.ClaimRouting(ctx, n.GetID(), nb.routingClaimTimeout)
-				if claimErr != nil {
-					return claimErr
-				}
-				if claimed {
-					if err = nb.eventsMan.Emit(nb.routingContext(ctx, n), events.NotificationOutRouteEvent, n.GetID()); err != nil {
-						_ = nb.notificationRepo.UnclaimRouting(ctx, n.GetID())
-						logger.WithError(err).WithField("notification_id", n.GetID()).Warn("could not re-emit notification out route")
-						return err
-					}
-					logger.WithField("notification_id", n.GetID()).Info("re-routing released notification that was never dispatched")
+				if err = nb.rerouteReleased(ctx, logger, n); err != nil {
+					return err
 				}
 			} else {
 				n.ReleasedAt = &releaseDate
@@ -383,7 +404,11 @@ func (nb *notificationBusiness) Release(ctx context.Context, releaseReq *notific
 
 			err = nb.eventsMan.Emit(nb.routingContext(ctx, n), events.NotificationOutRouteEvent, n.GetID())
 			if err != nil {
-				// The claim lapses after the routing lease; the sweeper routes it then.
+				// Give the claim back so a retried Release (or the sweeper) can route it now
+				// rather than after the claim timeout; it stays released.
+				if unclaimErr := nb.notificationRepo.UnclaimRouting(ctx, n.GetID()); unclaimErr != nil {
+					logger.WithError(unclaimErr).WithField("notification_id", n.GetID()).Warn("could not give back the routing claim")
+				}
 				logger.WithError(err).WithField("notification_id", n.GetID()).Warn("could not emit notification out route")
 				return err
 			}
