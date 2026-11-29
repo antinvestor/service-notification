@@ -166,7 +166,7 @@ func (bs *BaseTestSuite) createService(
 		events.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 		events.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 		events.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli),
-		events.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, notificationStatusRepo),
+		events.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
 		events.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli, notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)))...)
 
 	// Get absolute path to migrations directory using source file location

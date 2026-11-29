@@ -120,7 +120,8 @@ func main() {
 		notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo,
 		business.WithStaffChecker(authz.NewStaffChecker(sm.GetAuthorizer(ctx))),
 		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
-		business.WithPriorityTemplates(cfg.PriorityTemplates...))
+		business.WithPriorityTemplates(cfg.PriorityTemplates...),
+		business.WithRoutingClaimTimeout(cfg.RoutingClaimTimeout))
 
 	// Setup Connect server
 	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness)
@@ -128,7 +129,16 @@ func main() {
 	// Runtime only — permission manifests publish on the setup Job path above.
 	// Routes released notifications whose routing claim lapsed (a pod died between the
 	// claim and the routing emit). Every replica sweeps; the claim routes each one once.
-	sweeper := events2.NewRoutingSweeper(evtsMan, notificationRepo, events2.DefaultRoutingLease)
+	sweeper := events2.NewRoutingSweeper(evtsMan, notificationRepo, cfg.RoutingClaimTimeout,
+		events2.WithSweepMaxAge(cfg.RoutingSweepMaxAge),
+		events2.WithSweepPriorityTemplates(func(ctx context.Context) (map[string]struct{}, error) {
+			ids, idErr := templateRepo.IDsByName(ctx, cfg.PriorityTemplates...)
+			set := make(map[string]struct{}, len(ids))
+			for _, id := range ids {
+				set[id] = struct{}{}
+			}
+			return set, idErr
+		}))
 
 	serviceOptions := append(lanes.Options(),
 		frame.WithBackgroundConsumer(func(ctx context.Context) error {
@@ -136,11 +146,12 @@ func main() {
 		}),
 		frame.WithHTTPHandler(connectHandler),
 		frame.WithRegisterEvents(
-			events2.NewNotificationSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
+			events2.NewNotificationSave(ctx, evtsMan, notificationRepo, notificationStatusRepo,
+				events2.WithRoutingLease(cfg.RoutingClaimTimeout)),
 			events2.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 			events2.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli),
-			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, notificationStatusRepo),
+			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
 			events2.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli,
 				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)),
 	)

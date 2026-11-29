@@ -3,7 +3,6 @@ package events
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
@@ -113,15 +112,18 @@ func (e *NotificationInRoute) Execute(ctx context.Context, payload any) error {
 
 	n.RouteID = route.ID
 
-	updated, err := e.notificationRepo.Update(ctx, n, "route_id", "notification_type")
+	// Record the route and mark the notification routed in one conditional update; a
+	// duplicate delivery of this step stops here instead of delivering twice.
+	marked, err := e.notificationRepo.MarkRouted(ctx, n.GetID(), map[string]any{
+		"route_id": n.RouteID, "notification_type": n.NotificationType,
+	})
 	if err != nil {
 		logger.WithError(err).Error("could not save routed notification to database")
 		return err
 	}
-	if updated == 0 {
-		// The row changed under a version-checked write: redeliver and route from a
-		// fresh read rather than publish without the route recorded.
-		return fmt.Errorf("notification %s changed while routing; retrying", n.GetID())
+	if !marked {
+		logger.Debug("notification routed by another delivery of this step, skipping")
+		return nil
 	}
 
 	err = e.eventMan.Emit(ctx, NotificationInQueueEvent, n.GetID())

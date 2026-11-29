@@ -4,12 +4,12 @@ import (
 	"context"
 	"time"
 
-	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/tenancy"
 	"github.com/pitabwire/frame/v3/workerpool"
+	"gorm.io/gorm"
 )
 
 type NotificationRepository interface {
@@ -17,24 +17,29 @@ type NotificationRepository interface {
 	GetByIDList(ctx context.Context, id ...string) ([]*models.Notification, error)
 	GetByExternalID(ctx context.Context, externalID string) (*models.Notification, error)
 
-	// ClaimRouting marks a released notification as being routed (state CHECKED). It
-	// succeeds from CREATED, or from a CHECKED claim older than lease (its routing never
-	// happened: the pod died, or the emit failed). Exactly one caller wins a claim.
-	ClaimRouting(ctx context.Context, id string, lease time.Duration) (bool, error)
+	// ClaimRouting claims a released, not yet routed notification for routing. It
+	// succeeds when routing was never claimed, or the last claim is older than
+	// staleAfter (its routing step never ran: the pod died, or the emit failed). Exactly
+	// one caller wins; every claim counts as an attempt.
+	ClaimRouting(ctx context.Context, id string, staleAfter time.Duration) (bool, error)
 	// ReleaseAndClaim sets released_at and claims routing in one update. It reports false
 	// when the notification was already released.
 	ReleaseAndClaim(ctx context.Context, id string, at time.Time) (bool, error)
-	// UnclaimRouting hands a claim back (CHECKED to CREATED) after the routing emit failed.
+	// UnclaimRouting hands a claim back after the routing emit failed.
 	UnclaimRouting(ctx context.Context, id string) error
+	// MarkRouted sets routed_at, together with columns, only if no routing step or final
+	// status got there first. The winner proceeds; a duplicate routing step stops.
+	MarkRouted(ctx context.Context, id string, columns map[string]any) (bool, error)
 	// MoveStatus writes the status columns only while the notification still points at
 	// expectedStatusID. It never touches version, so other writers' version-checked
 	// updates are not invalidated.
 	MoveStatus(ctx context.Context, id, expectedStatusID string, columns map[string]any) (bool, error)
 	// SetColumns writes columns unconditionally (no version check, no version bump).
 	SetColumns(ctx context.Context, id string, columns map[string]any) (bool, error)
-	// ListRoutingStuck returns released notifications not routed whose last change is
-	// older than before, in every partition.
-	ListRoutingStuck(ctx context.Context, before time.Time, limit int) ([]*models.Notification, error)
+	// ListRoutingStuck returns released, unrouted notifications whose routing was never
+	// claimed or was claimed longer than staleAfter ago, released within maxAge, in every
+	// partition.
+	ListRoutingStuck(ctx context.Context, staleAfter, maxAge time.Duration, limit int) ([]*models.Notification, error)
 }
 
 type notificationRepository struct {
@@ -91,21 +96,37 @@ func (repo *notificationRepository) conditionalUpdate(ctx context.Context, colum
 	return result.RowsAffected > 0, nil
 }
 
-func (repo *notificationRepository) ClaimRouting(ctx context.Context, id string, lease time.Duration) (bool, error) {
-	return repo.conditionalUpdate(ctx, map[string]any{"state": int32(commonv1.STATE_CHECKED)},
-		"id = ? AND released_at IS NOT NULL AND (state = ? OR (state = ? AND modified_at < ?))",
-		id, int32(commonv1.STATE_CREATED), int32(commonv1.STATE_CHECKED), time.Now().Add(-lease))
+func (repo *notificationRepository) ClaimRouting(ctx context.Context, id string, staleAfter time.Duration) (bool, error) {
+	return repo.conditionalUpdate(ctx, claimColumns(time.Now()),
+		"id = ? AND released_at IS NOT NULL AND routed_at IS NULL AND (routing_claimed_at IS NULL OR routing_claimed_at < ?)",
+		id, time.Now().Add(-staleAfter))
+}
+
+func claimColumns(at time.Time) map[string]any {
+	return map[string]any{
+		"routing_claimed_at": at,
+		"routing_attempts":   gorm.Expr("routing_attempts + 1"),
+	}
 }
 
 func (repo *notificationRepository) ReleaseAndClaim(ctx context.Context, id string, at time.Time) (bool, error) {
-	return repo.conditionalUpdate(ctx, map[string]any{"released_at": at, "state": int32(commonv1.STATE_CHECKED)},
-		"id = ? AND released_at IS NULL", id)
+	columns := claimColumns(at)
+	columns["released_at"] = at
+	return repo.conditionalUpdate(ctx, columns, "id = ? AND released_at IS NULL", id)
 }
 
 func (repo *notificationRepository) UnclaimRouting(ctx context.Context, id string) error {
-	_, err := repo.conditionalUpdate(ctx, map[string]any{"state": int32(commonv1.STATE_CREATED)},
-		"id = ? AND state = ?", id, int32(commonv1.STATE_CHECKED))
+	_, err := repo.conditionalUpdate(ctx, map[string]any{"routing_claimed_at": nil},
+		"id = ? AND routed_at IS NULL", id)
 	return err
+}
+
+func (repo *notificationRepository) MarkRouted(ctx context.Context, id string, columns map[string]any) (bool, error) {
+	if columns == nil {
+		columns = map[string]any{}
+	}
+	columns["routed_at"] = time.Now()
+	return repo.conditionalUpdate(ctx, columns, "id = ? AND routed_at IS NULL", id)
 }
 
 func (repo *notificationRepository) MoveStatus(ctx context.Context, id, expectedStatusID string,
@@ -117,11 +138,22 @@ func (repo *notificationRepository) SetColumns(ctx context.Context, id string, c
 	return repo.conditionalUpdate(ctx, columns, "id = ?", id)
 }
 
-func (repo *notificationRepository) ListRoutingStuck(ctx context.Context, before time.Time, limit int) ([]*models.Notification, error) {
+func (repo *notificationRepository) ListRoutingStuck(ctx context.Context, staleAfter, maxAge time.Duration,
+	limit int) ([]*models.Notification, error) {
 	var stuck []*models.Notification
-	err := repo.Pool().DB(tenancy.WithSkipEnforcement(ctx), true).
-		Where("released_at IS NOT NULL AND state IN ? AND modified_at < ?",
-			[]int32{int32(commonv1.STATE_CREATED), int32(commonv1.STATE_CHECKED)}, before).
-		Order("modified_at ASC").Limit(limit).Find(&stuck).Error
+	err := RoutingStuckQuery(repo.Pool().DB(tenancy.WithSkipEnforcement(ctx), true), time.Now(), staleAfter, maxAge, limit).
+		Find(&stuck).Error
 	return stuck, err
+}
+
+// RoutingStuckQuery selects released, unrouted notifications released between maxAge and
+// staleAfter ago whose routing was never claimed or was claimed more than staleAfter ago.
+// The idx_notifications_routing_pending partial index serves it.
+func RoutingStuckQuery(db *gorm.DB, now time.Time, staleAfter, maxAge time.Duration, limit int) *gorm.DB {
+	stale := now.Add(-staleAfter)
+	return db.Model(&models.Notification{}).
+		Where("released_at IS NOT NULL AND routed_at IS NULL AND released_at > ? AND released_at < ?",
+			now.Add(-maxAge), stale).
+		Where("(routing_claimed_at IS NULL OR routing_claimed_at < ?)", stale).
+		Order("released_at ASC").Limit(limit)
 }

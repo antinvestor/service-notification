@@ -35,6 +35,8 @@ func TestSaveOrderingSuite(t *testing.T) {
 type saveRepos struct {
 	notifications repository.NotificationRepository
 	statuses      repository.NotificationStatusRepository
+	routes        repository.RouteRepository
+	templates     repository.TemplateRepository
 }
 
 func (s *SaveOrderingSuite) createRepos(t *testing.T, depOpts *definition.DependencyOption) (context.Context, saveRepos) {
@@ -64,6 +66,8 @@ func (s *SaveOrderingSuite) createRepos(t *testing.T, depOpts *definition.Depend
 	return ctx, saveRepos{
 		notifications: repository.NewNotificationRepository(ctx, dbPool, svc.WorkManager()),
 		statuses:      repository.NewNotificationStatusRepository(ctx, dbPool, svc.WorkManager()),
+		routes:        repository.NewRouteRepository(ctx, dbPool, svc.WorkManager()),
+		templates:     repository.NewTemplateRepository(ctx, dbPool, svc.WorkManager()),
 	}
 }
 
@@ -151,9 +155,10 @@ func (s *SaveOrderingSuite) Test_SaveRedelivery() {
 				if tt.progress {
 					stored, getErr := repos.notifications.GetByID(ctx, n.GetID())
 					require.NoError(t, getErr)
-					stored.State = int32(commonv1.STATE_ACTIVE)
-					_, getErr = repos.notifications.Update(ctx, stored, "state")
-					require.NoError(t, getErr)
+					// A routing step ran and marked it routed.
+					marked, markErr := repos.notifications.MarkRouted(ctx, stored.GetID(), nil)
+					require.NoError(t, markErr)
+					require.True(t, marked)
 				}
 
 				redelivered := &recordingEvents{}

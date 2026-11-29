@@ -195,7 +195,7 @@ func (s *RobustnessTestSuite) TestReleaseReroutesStuckNotification() {
 		// The claim was taken longer ago than the routing lease.
 		require.NoError(t, resources.NotificationRepo.Pool().DB(ctx, false).Exec(
 			"UPDATE notifications SET modified_at = ? WHERE id = ?",
-			time.Now().Add(-2*events.DefaultRoutingLease), n.GetID()).Error)
+			time.Now().Add(-2*events.DefaultRoutingClaimTimeout), n.GetID()).Error)
 
 		pipe, err := resources.NotificationBusiness.Release(ctx, &notificationv1.ReleaseRequest{Id: []string{n.GetID()}})
 		require.NoError(t, err)

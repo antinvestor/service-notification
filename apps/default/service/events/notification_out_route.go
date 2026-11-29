@@ -3,7 +3,6 @@ package events
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"buf.build/gen/go/antinvestor/profile/connectrpc/go/v2/profile/v1/profilev1connect"
@@ -25,7 +24,6 @@ type NotificationOutRoute struct {
 	profileCli       profilev1connect.ProfileServiceClient
 	notificationRepo repository.NotificationRepository
 	routeRepo        repository.RouteRepository
-	statusRepo       repository.NotificationStatusRepository
 }
 
 // NewNotificationOutRoute creates a new NotificationOutRoute event handler
@@ -33,15 +31,13 @@ type NotificationOutRoute struct {
 const stepRoutedForQueue = "routed_for_queue"
 
 func NewNotificationOutRoute(ctx context.Context, eventMan events.Manager, profileCli profilev1connect.ProfileServiceClient,
-	notificationRepo repository.NotificationRepository, routeRepo repository.RouteRepository,
-	statusRepo repository.NotificationStatusRepository) *NotificationOutRoute {
+	notificationRepo repository.NotificationRepository, routeRepo repository.RouteRepository) *NotificationOutRoute {
 
 	return &NotificationOutRoute{
 		eventMan:         eventMan,
 		profileCli:       profileCli,
 		notificationRepo: notificationRepo,
 		routeRepo:        routeRepo,
-		statusRepo:       statusRepo,
 	}
 }
 
@@ -77,9 +73,7 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 	}
 
 	// A redelivered or duplicated routing step must not route twice once routing is done.
-	if done, doneErr := event.routingDone(ctx, n); doneErr != nil {
-		return doneErr
-	} else if done {
+	if n.RoutedAt != nil {
 		logger.Debug("notification already routed, skipping duplicate")
 		return nil
 	}
@@ -217,15 +211,17 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 			updateColumns = append(updateColumns, "recipient_contact_id")
 		}
 	}
-	updated, err := event.notificationRepo.Update(ctx, n, updateColumns...)
+	// Record the route and mark the notification routed in one conditional update: of
+	// several deliveries of this step (redelivery, a sweep after a long backlog) only the
+	// first gets here and hands it to delivery; the others stop.
+	marked, err := event.notificationRepo.MarkRouted(ctx, n.GetID(), routedColumns(n, updateColumns))
 	if err != nil {
 		logger.WithError(err).Error("could not save routed notification to db")
 		return err
 	}
-	if updated == 0 {
-		// The row changed under a version-checked write: redeliver and route from a
-		// fresh read instead of delivering without the route recorded.
-		return fmt.Errorf("notification %s changed while routing; retrying", n.GetID())
+	if !marked {
+		logger.Debug("notification routed by another delivery of this step, skipping")
+		return nil
 	}
 
 	err = event.eventMan.Emit(ctx, NotificationOutQueueEvent, n.GetID())
@@ -264,18 +260,18 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 	return nil
 }
 
-// routingDone reports whether routing already completed: the notification's status is
-// the routed step, delivery started, or the notification is final.
-func (event *NotificationOutRoute) routingDone(ctx context.Context, n *models.Notification) (bool, error) {
-	if n.StatusID == "" || event.statusRepo == nil {
-		return false, nil
-	}
-	st, err := event.statusRepo.GetByID(ctx, n.StatusID)
-	if err != nil {
-		if data.ErrorIsNoRows(err) {
-			return false, nil
+// routedColumns returns the routing result columns to record with the routed marker.
+func routedColumns(n *models.Notification, names []string) map[string]any {
+	columns := make(map[string]any, len(names))
+	for _, column := range names {
+		switch column {
+		case "route_id":
+			columns[column] = n.RouteID
+		case "notification_type":
+			columns[column] = n.NotificationType
+		case "recipient_contact_id":
+			columns[column] = n.RecipientContactID
 		}
-		return false, err
 	}
-	return st.DeliveryStarted() || st.Extra.GetString("step") == stepRoutedForQueue, nil
+	return columns
 }

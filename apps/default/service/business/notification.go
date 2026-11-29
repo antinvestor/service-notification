@@ -56,6 +56,7 @@ func NewNotificationBusiness(_ context.Context,
 		routeRepo:              routeRepo,
 		sensitiveTemplates:     map[string]struct{}{},
 		priorityTemplates:      map[string]struct{}{},
+		routingClaimTimeout:    events.DefaultRoutingClaimTimeout,
 	}
 	for _, opt := range opts {
 		opt(nb)
@@ -65,6 +66,12 @@ func NewNotificationBusiness(_ context.Context,
 
 // Option configures the notification business.
 type Option func(*notificationBusiness)
+
+// WithRoutingClaimTimeout sets how long a routing claim stands before Release may route a
+// released but unrouted notification again (events.DefaultRoutingClaimTimeout by default).
+func WithRoutingClaimTimeout(timeout time.Duration) Option {
+	return func(nb *notificationBusiness) { nb.routingClaimTimeout = timeout }
+}
 
 // WithPriorityTemplates names the templates whose sends are latency critical. Their
 // processing runs on the priority lane (events.WithPriorityLane).
@@ -104,6 +111,7 @@ func (nb *notificationBusiness) templateName(ctx context.Context, templateID str
 }
 
 type notificationBusiness struct {
+	routingClaimTimeout    time.Duration
 	staff                  staffChecker
 	sensitiveTemplates     map[string]struct{}
 	priorityTemplates      map[string]struct{}
@@ -252,7 +260,7 @@ func (nb *notificationBusiness) StatusUpdate(ctx context.Context, statusReq *com
 
 	nStatus := models.NotificationStatus{
 		NotificationID: n.GetID(),
-		State:          int32(statusReq.GetState()),
+		State:          int32(reportedState(statusReq.GetState(), statusReq.GetStatus())),
 		Status:         int32(statusReq.GetStatus()),
 		ExternalID:     statusReq.GetExternalId(),
 		Extra:          statusReq.GetExtras().AsMap(),
@@ -268,6 +276,20 @@ func (nb *notificationBusiness) StatusUpdate(ctx context.Context, statusReq *com
 	}
 
 	return nStatus.ToAPI(), nil
+}
+
+// reportedState is the state recorded for a status report. Reports arrive after the
+// notification was routed, so a client's state never moves it back before ACTIVE (the
+// proto default, CREATED, is what a report without a state carries), and a failure
+// is always INACTIVE.
+func reportedState(state commonv1.STATE, status commonv1.STATUS) commonv1.STATE {
+	if status == commonv1.STATUS_FAILED {
+		return commonv1.STATE_INACTIVE
+	}
+	if state < commonv1.STATE_ACTIVE {
+		return commonv1.STATE_ACTIVE
+	}
+	return state
 }
 
 // resolveNotification loads a notification by id, or by the provider-assigned external id
@@ -316,7 +338,7 @@ func (nb *notificationBusiness) Release(ctx context.Context, releaseReq *notific
 				// Released but never routed (the routing emit was lost): route it, through
 				// the same claim the save handler takes, so a routing still in flight (claim
 				// within its lease) is not doubled.
-				claimed, claimErr := nb.notificationRepo.ClaimRouting(ctx, n.GetID(), events.DefaultRoutingLease)
+				claimed, claimErr := nb.notificationRepo.ClaimRouting(ctx, n.GetID(), nb.routingClaimTimeout)
 				if claimErr != nil {
 					return claimErr
 				}

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"time"
+
 	"github.com/pitabwire/frame/v3/config"
 )
 
@@ -25,5 +27,11 @@ type NotificationConfig struct {
 	EventsPriorityQueueURL string `envDefault:"" env:"EVENTS_PRIORITY_QUEUE_URL"`
 	// PriorityTemplates are the template names whose sends are latency critical (one-time
 	// codes, contact verification).
-	PriorityTemplates []string `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
+	// RoutingClaimTimeout is how long a routing claim stands before the notification may
+	// be claimed and routed again (a redelivered save, Release or the sweeper). Keep it
+	// well above the worst queue lag: a claim ends only once a routing step ran.
+	RoutingClaimTimeout time.Duration `envDefault:"15m" env:"ROUTING_CLAIM_TIMEOUT"`
+	// RoutingSweepMaxAge is the oldest release the routing sweeper acts on.
+	RoutingSweepMaxAge time.Duration `envDefault:"1h" env:"ROUTING_SWEEP_MAX_AGE"`
+	PriorityTemplates  []string      `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
 }

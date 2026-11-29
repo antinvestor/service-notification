@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
@@ -11,6 +12,7 @@ import (
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/util"
+	"gorm.io/gorm"
 )
 
 // NotificationStatusSaveEvent is the event name for saving notification status records
@@ -129,6 +131,10 @@ func (e *NotificationStatusSave) applyStatus(ctx context.Context, logger *util.L
 			n.StatusID = nStatus.ID
 			n.State = nStatus.State
 			columns["status_id"], columns["state"] = n.StatusID, n.State
+			if nStatus.IsFinal() {
+				// A final status ends routing for good, whatever state a client reported.
+				columns["routed_at"] = gorm.Expr("COALESCE(routed_at, ?)", time.Now())
+			}
 		} else if !applies {
 			logger.WithFields(map[string]any{
 				"current_status_id": n.StatusID,
@@ -209,8 +215,13 @@ func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *u
 	}
 
 	nStatus.Extra[models.StatusExtraFallbackNotificationID] = child.GetID()
-	if _, err = e.notificationStatusRepo.Update(ctx, nStatus, "extra"); err != nil {
+	// Not version-checked: a redelivered status payload carries version 0.
+	recorded, err := e.notificationStatusRepo.SetExtra(ctx, nStatus.GetID(), nStatus.Extra)
+	switch {
+	case err != nil:
 		logger.WithError(err).Warn("could not record fallback notification id on parent status")
+	case !recorded:
+		logger.Warn("parent status row not found while recording its fallback notification id")
 	}
 
 	logger.Info("scheduled delivery retry on fallback channel")

@@ -154,6 +154,14 @@ type Notification struct {
 
 	StatusID string `gorm:"type:varchar(50)"`
 	Priority int32
+
+	// Routing markers, written only by the server (never from client input).
+	// RoutingClaimedAt is when routing was last claimed (save, Release or sweeper);
+	// RoutedAt is when a routing step handed the notification to delivery, or a final
+	// status ended it; RoutingAttempts counts claims.
+	RoutingClaimedAt *time.Time
+	RoutedAt         *time.Time
+	RoutingAttempts  int `gorm:"not null;default:0"`
 }
 
 func (model *Notification) IsReleased() bool {
@@ -313,6 +321,11 @@ var statusProgress = map[commonv1.STATUS]int{
 	commonv1.STATUS_UNKNOWN:    0,
 	commonv1.STATUS_QUEUED:     1,
 	commonv1.STATUS_IN_PROCESS: 2,
+}
+
+// IsFinal reports whether the status is final (successful or failed).
+func (model *NotificationStatus) IsFinal() bool {
+	return model.isFinal()
 }
 
 func (model *NotificationStatus) isFinal() bool {

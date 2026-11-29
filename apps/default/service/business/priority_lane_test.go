@@ -148,3 +148,37 @@ func (s *LaneTestSuite) TestStatusUpdateKeepsPriorityLane() {
 }
 
 const verificationTemplateName = "template.profilev1.contact.verification"
+
+// A report's state never moves a notification back before routing: the proto default
+// (CREATED) becomes ACTIVE, and a failure is always INACTIVE.
+func (s *LaneTestSuite) TestStatusUpdateNormalisesReportedState() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		_, ctx, res := s.CreateService(t, dep)
+		testCases := []struct {
+			name      string
+			state     commonv1.STATE
+			status    commonv1.STATUS
+			wantState commonv1.STATE
+		}{
+			{name: "delivered without a state", state: commonv1.STATE_CREATED, status: commonv1.STATUS_SUCCESSFUL, wantState: commonv1.STATE_ACTIVE},
+			{name: "checked report", state: commonv1.STATE_CHECKED, status: commonv1.STATUS_IN_PROCESS, wantState: commonv1.STATE_ACTIVE},
+			{name: "failure reported active", state: commonv1.STATE_ACTIVE, status: commonv1.STATUS_FAILED, wantState: commonv1.STATE_INACTIVE},
+			{name: "delivered inactive", state: commonv1.STATE_INACTIVE, status: commonv1.STATUS_SUCCESSFUL, wantState: commonv1.STATE_INACTIVE},
+		}
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				n := &models.Notification{OutBound: true, RecipientContactID: "c-1"}
+				n.GenID(ctx)
+				require.NoError(t, res.NotificationRepo.Create(ctx, n))
+				rec := &laneRecorder{}
+				nb := business.NewNotificationBusiness(ctx, nil, rec, nil, nil,
+					res.NotificationRepo, res.NotificationStatusRepo, res.LanguageRepo, res.TemplateRepo,
+					res.TemplateDataRepo, res.RouteRepo)
+				_, err := nb.StatusUpdate(ctx, &commonv1.StatusUpdateRequest{Id: n.GetID(), State: tc.state, Status: tc.status})
+				require.NoError(t, err)
+				require.Len(t, rec.emits, 1)
+				require.Equal(t, int32(tc.wantState), rec.emits[0].payload.(models.NotificationStatus).State)
+			})
+		}
+	})
+}

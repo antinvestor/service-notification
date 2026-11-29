@@ -23,15 +23,17 @@ type NotificationSave struct {
 	routingLease           time.Duration
 }
 
-// DefaultRoutingLease is how long a routing claim is held before a redelivered save or
-// the sweeper may route the notification again. It is well above a routing step's run
-// time and below the queue's redelivery horizon.
-const DefaultRoutingLease = 2 * time.Minute
+// DefaultRoutingClaimTimeout is how long a routing claim stands before a redelivered save
+// or the sweeper may claim the notification again. A claim only ends when a routing step
+// marks the notification routed, and that step may wait behind a long queue backlog, so
+// the timeout is far above the worst queue lag expected; a duplicate routing step that
+// still slips through stops at the routed marker.
+const DefaultRoutingClaimTimeout = 15 * time.Minute
 
 // SaveOption configures the save handler.
 type SaveOption func(*NotificationSave)
 
-// WithRoutingLease overrides DefaultRoutingLease.
+// WithRoutingLease overrides DefaultRoutingClaimTimeout for this handler.
 func WithRoutingLease(lease time.Duration) SaveOption {
 	return func(e *NotificationSave) { e.routingLease = lease }
 }
@@ -43,7 +45,7 @@ func NewNotificationSave(_ context.Context, eventMan events.Manager, notificatio
 		eventMan:               eventMan,
 		notificationRepo:       notificationRepo,
 		notificationStatusRepo: notificationStatusRepo,
-		routingLease:           DefaultRoutingLease,
+		routingLease:           DefaultRoutingClaimTimeout,
 	}
 	for _, opt := range opts {
 		opt(e)
@@ -118,10 +120,11 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 		return e.markPendingRelease(ctx, logger, notification)
 	}
 
-	// Route once: whichever delivery of this save claims the notification (CREATED to
-	// CHECKED, a conditional update) emits the routing step; a redelivery or a concurrent
-	// delivery finds it claimed. A claim whose emit never happened (the pod died) lapses
-	// after the routing lease, so a later redelivery or the sweeper routes it.
+	// Route once: whichever delivery of this save claims the notification (through
+	// a conditional update on the routing markers) emits the routing step; a redelivery
+	// or a concurrent delivery finds it claimed. A claim whose emit never happened (the
+	// pod died) can be claimed again after the claim timeout, by a later redelivery or
+	// by the sweeper.
 	claimed, err := e.notificationRepo.ClaimRouting(ctx, notification.GetID(), e.routingLease)
 	if err != nil {
 		logger.WithError(err).Error("could not claim notification for routing")
