@@ -14,4 +14,8 @@ type NotificationConfig struct {
 	NotificationServiceWorkloadAPITargetPath string `envDefault:"/ns/notifications/sa/service-notification" env:"NOTIFICATION_SERVICE_WORKLOAD_API_TARGET_PATH"`
 
 	DefaultLanguageCode string `envDefault:"en" env:"DEFAULT_LANGUAGE_CODE"`
+
+	// SensitiveTemplates are template names whose content (one-time codes) is returned
+	// only to the recipient and to internal services.
+	SensitiveTemplates []string `envDefault:"template.profilev1.contact.verification" env:"SENSITIVE_TEMPLATES" envSeparator:","`
 }

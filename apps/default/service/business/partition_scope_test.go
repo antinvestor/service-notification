@@ -7,9 +7,11 @@ import (
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"connectrpc.com/connect/v2"
+	"github.com/antinvestor/service-notification/apps/default/service/authz"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/antinvestor/service-notification/apps/default/tests"
+	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/frame/v3/workerpool"
@@ -39,6 +41,23 @@ type caller struct {
 	internal  bool
 	partition string // the token's partition; empty for a token without one
 	header    string // partition sent in the tenancy headers (internal callers only)
+	profile   string // the caller's profile id; random when empty
+	role      string // a role seeded for the caller on its token's partition
+}
+
+func (c caller) subject() string {
+	if c.profile != "" {
+		return c.profile
+	}
+	return "caller-" + c.name
+}
+
+// seedRole writes the caller's role tuples; callers without a role get none.
+func (s *PartitionScopeSuite) seedRole(ctx context.Context, svc *frame.Service, c caller) {
+	if c.role == "" {
+		return
+	}
+	s.SeedTenantRole(ctx, svc, scopeTenant, c.partition, c.subject(), c.role)
 }
 
 func (c caller) context(ctx context.Context) context.Context {
@@ -47,7 +66,7 @@ func (c caller) context(ctx context.Context) context.Context {
 		PartitionID: c.partition,
 		AccessID:    util.IDString(),
 	}
-	claims.Subject = "caller-" + util.RandomAlphaNumericString(6)
+	claims.Subject = c.subject()
 	if c.internal {
 		claims.Roles = []string{security.ConstantSystemInternalRole}
 	}
@@ -82,7 +101,7 @@ func (s *PartitionScopeSuite) TestReadsAreScopedToCallerPartition() {
 		wantSeen   []int // indexes into the seeded notifications
 		wantDenied bool
 	}{
-		{caller: caller{name: "user in partition 1", partition: scopePartition1}, wantSeen: []int{0}},
+		{caller: caller{name: "viewer in partition 1", partition: scopePartition1, role: authz.RoleViewer}, wantSeen: []int{0}},
 		{caller: caller{name: "service without tenancy headers", internal: true, partition: scopePartition1}, wantSeen: []int{0}},
 		{caller: caller{name: "service with partition 2 headers", internal: true, partition: scopePartition1, header: scopePartition2}, wantSeen: []int{1}},
 		{caller: caller{name: "service token without a partition", internal: true}, wantDenied: true},
@@ -90,7 +109,10 @@ func (s *PartitionScopeSuite) TestReadsAreScopedToCallerPartition() {
 	}
 
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
-		_, ctx, res, owner := s.CreateRestrictedService(t, dep)
+		svc, ctx, res, owner := s.CreateRestrictedService(t, dep)
+		for _, tc := range testCases {
+			s.seedRole(ctx, svc, tc.caller)
+		}
 
 		seeded := []*models.Notification{
 			seedScoped(t, owner, scopePartition1, ""),

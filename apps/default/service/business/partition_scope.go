@@ -37,3 +37,19 @@ func partitionScoped(ctx context.Context) (context.Context, error) {
 	}
 	return tenancy.WithClaims(ctx, &scoped), nil
 }
+
+// statusUpdateScoped scopes a StatusUpdate lookup. Internal services keep reaching every
+// partition: the integrations report delivery by notification id and by provider id
+// without tenancy headers (pkg/events/status_update.go). Users are scoped to their
+// partition like Status, and may not look notifications up by provider id.
+func statusUpdateScoped(ctx context.Context, id string) (context.Context, error) {
+	claims := security.ClaimsFromContext(ctx)
+	if claims == nil || claims.IsInternalSystem() {
+		return ctx, nil
+	}
+	if id == "" {
+		return ctx, connect.NewError(connect.CodePermissionDenied,
+			"status updates by provider id are reserved for internal services")
+	}
+	return partitionScoped(ctx)
+}

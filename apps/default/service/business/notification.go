@@ -39,8 +39,9 @@ func NewNotificationBusiness(_ context.Context,
 	templateRepo repository.TemplateRepository,
 	templateDataRepo repository.TemplateDataRepository,
 	routeRepo repository.RouteRepository,
+	opts ...Option,
 ) NotificationBusiness {
-	return &notificationBusiness{
+	nb := &notificationBusiness{
 		workMan:                workMan,
 		eventsMan:              eventsMan,
 		profileCli:             profileCli,
@@ -51,10 +52,20 @@ func NewNotificationBusiness(_ context.Context,
 		templateRepo:           templateRepo,
 		templateDataRepo:       templateDataRepo,
 		routeRepo:              routeRepo,
+		sensitiveTemplates:     map[string]struct{}{},
 	}
+	for _, opt := range opts {
+		opt(nb)
+	}
+	return nb
 }
 
+// Option configures the notification business.
+type Option func(*notificationBusiness)
+
 type notificationBusiness struct {
+	staff                  staffChecker
+	sensitiveTemplates     map[string]struct{}
 	eventsMan              fevents.Manager
 	workMan                workerpool.Manager
 	profileCli             profilev1connect.ProfileServiceClient
@@ -183,6 +194,13 @@ func (nb *notificationBusiness) Status(ctx context.Context, statusReq *commonv1.
 		logger.WithError(err).Warn("could not get by id")
 		return nil, err
 	}
+	reader, err := nb.scopeReader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !reader.visible(n) {
+		return nil, connect.NewError(connect.CodeNotFound, "notification not found")
+	}
 
 	nStatus, err := nb.notificationStatusRepo.GetByID(ctx, n.StatusID)
 	if err != nil {
@@ -198,6 +216,11 @@ func (nb *notificationBusiness) StatusUpdate(ctx context.Context, statusReq *com
 		"external_id":     statusReq.GetExternalId(),
 	})
 	logger.Debug("handling status update request")
+
+	ctx, err := statusUpdateScoped(ctx, statusReq.GetId())
+	if err != nil {
+		return nil, err
+	}
 
 	n, err := nb.resolveNotification(ctx, statusReq.GetId(), statusReq.GetExternalId())
 	if err != nil {
@@ -452,6 +475,15 @@ func (nb *notificationBusiness) Search(ctx context.Context, searchQuery *commonv
 	if err != nil {
 		return err
 	}
+	reader, err := nb.scopeReader(ctx)
+	if err != nil {
+		return err
+	}
+	if reader.recipientOnly {
+		// Overrides any recipient filter the caller sent.
+		andFilters["recipient_profile_id = ?"] = reader.profileID
+	}
+	sensitive := nb.sensitiveTemplateIDs(ctx)
 	if len(andFilters) > 0 {
 		searchOpts = append(searchOpts, data.WithSearchFiltersAndByValue(andFilters))
 	}
@@ -467,6 +499,9 @@ func (nb *notificationBusiness) Search(ctx context.Context, searchQuery *commonv
 	}
 
 	return workerpool.ConsumeResultStream(ctx, results, func(res []*models.Notification) error {
+		for _, n := range res {
+			reader.redact(n, sensitive)
+		}
 		finalRes, convErr := nb.convertNotificationsToAPI(ctx, res)
 		if convErr != nil {
 			return convErr
