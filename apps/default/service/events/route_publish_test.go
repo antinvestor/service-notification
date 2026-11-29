@@ -172,3 +172,39 @@ func (s *RoutePublishSuite) Test_InQueuePublishToRoute() {
 		}
 	})
 }
+
+// A route whose queue URI can never be opened is retried a bounded number of times, then
+// fails the notification instead of being redelivered forever.
+func (s *RoutePublishSuite) Test_UninitialisableRouteFailsAfterBoundedAttempts() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, env := s.createEnv(t, dep)
+
+		route := &models.Route{Name: "broken", Mode: models.RouteModeReceive, RouteType: models.RouteTypeSMSForm,
+			Uri: "nodriver://never-" + util.RandomAlphaNumericString(6)}
+		route.GenID(ctx)
+		route.TenantID = seededTenantID
+		route.PartitionID = seededPartitionID
+		require.NoError(t, env.routes.Create(ctx, route))
+
+		n := &models.Notification{RouteID: route.ID, RecipientContactID: "c-1", Message: "hi"}
+		n.GenID(ctx)
+		n.TenantID = seededTenantID
+		n.PartitionID = seededPartitionID
+		require.NoError(t, env.notifications.Create(ctx, n))
+
+		rec := &recordingEvents{}
+		handler := NewNotificationInQueue(ctx, env.qMan, rec, env.notifications, env.languages, env.routes, nil)
+		id := n.GetID()
+
+		for attempt := 1; attempt < maxRoutePublisherAttempts; attempt++ {
+			require.Error(t, handler.Execute(ctx, &id), "attempt %d is redelivered", attempt)
+			require.Empty(t, rec.statuses(), "attempt %d does not fail the notification", attempt)
+		}
+		require.NoError(t, handler.Execute(ctx, &id), "the last attempt settles the notification")
+		statuses := rec.statuses()
+		require.Len(t, statuses, 1)
+		require.Equal(t, int32(commonv1.STATUS_FAILED), statuses[0].Status)
+		require.Equal(t, "load_route", statuses[0].Extra["step"])
+		require.Contains(t, statuses[0].Extra["error"], route.ID)
+	})
+}

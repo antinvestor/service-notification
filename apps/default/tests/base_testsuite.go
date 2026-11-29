@@ -193,6 +193,8 @@ func (bs *BaseTestSuite) createService(
 		templateRepo,
 		templateDataRepo,
 		routeRepo,
+		business.WithStaffChecker(authz.NewStaffChecker(svc.SecurityManager().GetAuthorizer(ctx))),
+		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
 	)
 
 	// Package all resources for easy reuse

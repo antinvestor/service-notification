@@ -155,7 +155,7 @@ func (event *NotificationOutQueue) Execute(ctx context.Context, payload any) err
 	}
 
 	// Queue a message for further processing by peripheral services
-	err = publishToRoute(ctx, event.qMan, event.routeRepo, n.RouteID, binaryProto, metadata)
+	err = publishToRoute(ctx, event.qMan, event.routeRepo, n.GetID(), n.RouteID, binaryProto, metadata)
 	if err != nil {
 		return routeFailure(ctx, logger, event.eventMan, n, err)
 	}

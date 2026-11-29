@@ -112,7 +112,9 @@ func main() {
 
 	// Create business logic with all dependencies
 	notificationBusiness := business.NewNotificationBusiness(ctx, workMan, evtsMan, profileCli, tenancyCli,
-		notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)
+		notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo,
+		business.WithStaffChecker(authz.NewStaffChecker(sm.GetAuthorizer(ctx))),
+		business.WithSensitiveTemplates(cfg.SensitiveTemplates...))
 
 	// Setup Connect server
 	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness)
