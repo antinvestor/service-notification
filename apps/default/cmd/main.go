@@ -126,14 +126,21 @@ func main() {
 	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness)
 
 	// Runtime only — permission manifests publish on the setup Job path above.
+	// Routes released notifications whose routing claim lapsed (a pod died between the
+	// claim and the routing emit). Every replica sweeps; the claim routes each one once.
+	sweeper := events2.NewRoutingSweeper(evtsMan, notificationRepo, events2.DefaultRoutingLease)
+
 	serviceOptions := append(lanes.Options(),
+		frame.WithBackgroundConsumer(func(ctx context.Context) error {
+			return sweeper.Run(ctx, events2.DefaultRoutingSweepInterval)
+		}),
 		frame.WithHTTPHandler(connectHandler),
 		frame.WithRegisterEvents(
 			events2.NewNotificationSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 			events2.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 			events2.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli),
-			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
+			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, notificationStatusRepo),
 			events2.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli,
 				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)),
 	)

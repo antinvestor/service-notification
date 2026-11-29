@@ -121,13 +121,15 @@ func (e *NotificationStatusSave) applyStatus(ctx context.Context, logger *util.L
 			return nil, err
 		}
 
-		var columns []string
+		expected := n.StatusID
+		columns := map[string]any{}
 		applies := nStatus.Supersedes(current)
-		if applies && n.StatusID != nStatus.ID {
+		moves := applies && n.StatusID != nStatus.ID
+		if moves {
 			n.StatusID = nStatus.ID
 			n.State = nStatus.State
-			columns = append(columns, "status_id", "state")
-		} else {
+			columns["status_id"], columns["state"] = n.StatusID, n.State
+		} else if !applies {
 			logger.WithFields(map[string]any{
 				"current_status_id": n.StatusID,
 				"status_id":         nStatus.ID,
@@ -135,24 +137,30 @@ func (e *NotificationStatusSave) applyStatus(ctx context.Context, logger *util.L
 		}
 		if n.TransientID == "" && nStatus.TransientID != "" {
 			n.TransientID = nStatus.TransientID
-			columns = append(columns, "transient_id")
+			columns["transient_id"] = n.TransientID
 		}
 		if nStatus.ExternalID != "" && nStatus.ExternalID != n.ExternalID && (applies || n.ExternalID == "") {
 			n.ExternalID = nStatus.ExternalID
-			columns = append(columns, "external_id")
+			columns["external_id"] = n.ExternalID
 		}
 		if len(columns) == 0 {
 			return n, nil
 		}
 
-		// version is selected so the hook's increment is written: concurrent appliers of
-		// the same version then conflict instead of both succeeding.
-		updated, err := e.NotificationRepo.Update(ctx, n, append(columns, "version", "modified_at")...)
+		// Conditional on the status the decision was made against, and without touching
+		// version, so concurrent status events re-evaluate and other writers' updates of
+		// the row (route, release) are not invalidated.
+		var updated bool
+		if moves {
+			updated, err = e.NotificationRepo.MoveStatus(ctx, n.GetID(), expected, columns)
+		} else {
+			updated, err = e.NotificationRepo.SetColumns(ctx, n.GetID(), columns)
+		}
 		if err != nil {
 			logger.WithError(err).Error("could not save notification update to db")
 			return nil, err
 		}
-		if updated > 0 {
+		if updated {
 			return n, nil
 		}
 		logger.Debug("notification changed concurrently, re-evaluating status")

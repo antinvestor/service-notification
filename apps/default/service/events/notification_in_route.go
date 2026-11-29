@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
@@ -112,10 +113,15 @@ func (e *NotificationInRoute) Execute(ctx context.Context, payload any) error {
 
 	n.RouteID = route.ID
 
-	_, err = e.notificationRepo.Update(ctx, n, "route_id", "notification_type")
+	updated, err := e.notificationRepo.Update(ctx, n, "route_id", "notification_type")
 	if err != nil {
 		logger.WithError(err).Error("could not save routed notification to database")
 		return err
+	}
+	if updated == 0 {
+		// The row changed under a version-checked write: redeliver and route from a
+		// fresh read rather than publish without the route recorded.
+		return fmt.Errorf("notification %s changed while routing; retrying", n.GetID())
 	}
 
 	err = e.eventMan.Emit(ctx, NotificationInQueueEvent, n.GetID())

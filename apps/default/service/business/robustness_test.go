@@ -7,6 +7,7 @@ import (
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"connectrpc.com/connect/v2"
+	"github.com/antinvestor/service-notification/apps/default/service/events"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/tests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
@@ -180,7 +181,8 @@ func (s *RobustnessTestSuite) TestFailedStatusWithFallbackSpawnsChild() {
 }
 
 // A notification whose release was persisted but whose routing emit failed must be routed
-// by the next Release call rather than reported as already handled.
+// by the next Release call once its routing claim has lapsed, rather than reported as
+// already handled.
 func (s *RobustnessTestSuite) TestReleaseReroutesStuckNotification() {
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
 		_, ctx, resources := s.CreateService(t, dep)
@@ -190,6 +192,10 @@ func (s *RobustnessTestSuite) TestReleaseReroutesStuckNotification() {
 			n.ReleasedAt = &released
 			n.State = int32(commonv1.STATE_CHECKED)
 		})
+		// The claim was taken longer ago than the routing lease.
+		require.NoError(t, resources.NotificationRepo.Pool().DB(ctx, false).Exec(
+			"UPDATE notifications SET modified_at = ? WHERE id = ?",
+			time.Now().Add(-2*events.DefaultRoutingLease), n.GetID()).Error)
 
 		pipe, err := resources.NotificationBusiness.Release(ctx, &notificationv1.ReleaseRequest{Id: []string{n.GetID()}})
 		require.NoError(t, err)

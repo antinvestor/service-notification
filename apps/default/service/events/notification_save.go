@@ -3,7 +3,7 @@ package events
 import (
 	"context"
 	"errors"
-	"fmt"
+	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
@@ -20,16 +20,35 @@ type NotificationSave struct {
 	eventMan               events.Manager
 	notificationRepo       repository.NotificationRepository
 	notificationStatusRepo repository.NotificationStatusRepository
+	routingLease           time.Duration
+}
+
+// DefaultRoutingLease is how long a routing claim is held before a redelivered save or
+// the sweeper may route the notification again. It is well above a routing step's run
+// time and below the queue's redelivery horizon.
+const DefaultRoutingLease = 2 * time.Minute
+
+// SaveOption configures the save handler.
+type SaveOption func(*NotificationSave)
+
+// WithRoutingLease overrides DefaultRoutingLease.
+func WithRoutingLease(lease time.Duration) SaveOption {
+	return func(e *NotificationSave) { e.routingLease = lease }
 }
 
 // NewNotificationSave creates a new NotificationSave event handler
 func NewNotificationSave(_ context.Context, eventMan events.Manager, notificationRepo repository.NotificationRepository,
-	notificationStatusRepo repository.NotificationStatusRepository) *NotificationSave {
-	return &NotificationSave{
+	notificationStatusRepo repository.NotificationStatusRepository, opts ...SaveOption) *NotificationSave {
+	e := &NotificationSave{
 		eventMan:               eventMan,
 		notificationRepo:       notificationRepo,
 		notificationStatusRepo: notificationStatusRepo,
+		routingLease:           DefaultRoutingLease,
 	}
+	for _, opt := range opts {
+		opt(e)
+	}
+	return e
 }
 
 func (e *NotificationSave) Name() string {
@@ -99,9 +118,11 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 		return e.markPendingRelease(ctx, logger, notification)
 	}
 
-	// Route once: whichever delivery of this save moves the notification out of CREATED
-	// emits the routing step; a redelivery or a concurrent delivery finds it claimed.
-	claimed, err := e.claimRouting(ctx, notification)
+	// Route once: whichever delivery of this save claims the notification (CREATED to
+	// CHECKED, a conditional update) emits the routing step; a redelivery or a concurrent
+	// delivery finds it claimed. A claim whose emit never happened (the pod died) lapses
+	// after the routing lease, so a later redelivery or the sweeper routes it.
+	claimed, err := e.notificationRepo.ClaimRouting(ctx, notification.GetID(), e.routingLease)
 	if err != nil {
 		logger.WithError(err).Error("could not claim notification for routing")
 		return err
@@ -111,15 +132,12 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 		return nil
 	}
 
-	next := NotificationOutRouteEvent
-	if !notification.OutBound {
-		next = NotificationInRouteEvent
-	}
-	if err = e.eventMan.Emit(ctx, next, notification.GetID()); err != nil {
+	if err = emitRouting(ctx, e.eventMan, notification); err != nil {
 		logger.WithError(err).Error("could not emit routing step")
-		// Hand the claim back so the redelivered save can route it.
-		if releaseErr := e.releaseRoutingClaim(ctx, notification); releaseErr != nil {
-			logger.WithError(releaseErr).Warn("could not release routing claim; Release recovers it")
+		// Hand the claim back so the redelivered save can route it; if that fails too,
+		// the claim lapses after the lease.
+		if releaseErr := e.notificationRepo.UnclaimRouting(ctx, notification.GetID()); releaseErr != nil {
+			logger.WithError(releaseErr).Warn("could not release routing claim; it lapses after the lease")
 		}
 		return err
 	}
@@ -128,42 +146,13 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 	return nil
 }
 
-// maxRoutingClaimAttempts bounds retries when other updates race the claim.
-const maxRoutingClaimAttempts = 5
-
-// claimRouting moves the notification from CREATED to CHECKED with a version-conditional
-// update. It reports false when the notification already left CREATED, so exactly one
-// delivery of a save routes it.
-func (e *NotificationSave) claimRouting(ctx context.Context, n *models.Notification) (bool, error) {
-	for range maxRoutingClaimAttempts {
-		if commonv1.STATE(n.State) != commonv1.STATE_CREATED {
-			return false, nil
-		}
-		n.State = int32(commonv1.STATE_CHECKED)
-		updated, err := e.notificationRepo.Update(ctx, n, "state", "version", "modified_at")
-		if err != nil {
-			return false, err
-		}
-		if updated > 0 {
-			return true, nil
-		}
-		// Another update won; look again.
-		if n, err = e.notificationRepo.GetByID(ctx, n.GetID()); err != nil {
-			return false, err
-		}
+// emitRouting emits the routing step of a claimed notification.
+func emitRouting(ctx context.Context, eventMan events.Manager, n *models.Notification) error {
+	next := NotificationOutRouteEvent
+	if !n.OutBound {
+		next = NotificationInRouteEvent
 	}
-	return false, fmt.Errorf("notification %s kept changing while claiming it for routing", n.GetID())
-}
-
-// releaseRoutingClaim returns a claimed notification to CREATED after the routing emit
-// failed, unless something else has moved it on meanwhile.
-func (e *NotificationSave) releaseRoutingClaim(ctx context.Context, n *models.Notification) error {
-	if commonv1.STATE(n.State) != commonv1.STATE_CHECKED {
-		return nil
-	}
-	n.State = int32(commonv1.STATE_CREATED)
-	_, err := e.notificationRepo.Update(ctx, n, "state", "version", "modified_at")
-	return err
+	return eventMan.Emit(ctx, next, n.GetID())
 }
 
 // markPendingRelease records that an unreleased send waits for Release. A redelivery

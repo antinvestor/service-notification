@@ -104,3 +104,47 @@ func (s *LaneTestSuite) TestQueueOutSelectsLaneByTemplate() {
 		}
 	})
 }
+
+// Delivery reports for a priority send stay on the priority lane: the status save they
+// trigger, and a fallback send it may schedule, are part of delivering the code.
+func (s *LaneTestSuite) TestStatusUpdateKeepsPriorityLane() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		_, ctx, res := s.CreateService(t, dep)
+
+		tmpl, err := res.TemplateRepo.GetByName(ctx, verificationTemplateName)
+		require.NoError(t, err)
+
+		testCases := []struct {
+			name         string
+			templateID   string
+			wantPriority bool
+		}{
+			{name: "verification code report", templateID: tmpl.GetID(), wantPriority: true},
+			{name: "bulk send report", templateID: "", wantPriority: false},
+		}
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				n := &models.Notification{OutBound: true, RecipientContactID: "c-1", TemplateID: tc.templateID}
+				n.GenID(ctx)
+				require.NoError(t, res.NotificationRepo.Create(ctx, n))
+
+				rec := &laneRecorder{}
+				nb := business.NewNotificationBusiness(ctx, nil, rec, nil, nil,
+					res.NotificationRepo, res.NotificationStatusRepo, res.LanguageRepo, res.TemplateRepo,
+					res.TemplateDataRepo, res.RouteRepo, business.WithPriorityTemplates(verificationTemplateName))
+
+				integration := &security.AuthenticationClaims{TenantID: "t", PartitionID: "p",
+					Roles: []string{security.ConstantSystemInternalRole}}
+				integration.Subject = "integration"
+				_, err := nb.StatusUpdate(integration.ClaimsToContext(ctx), &commonv1.StatusUpdateRequest{
+					Id: n.GetID(), State: commonv1.STATE_INACTIVE, Status: commonv1.STATUS_FAILED,
+				})
+				require.NoError(t, err)
+				require.Len(t, rec.emits, 1)
+				require.Equal(t, tc.wantPriority, rec.emits[0].priority)
+			})
+		}
+	})
+}
+
+const verificationTemplateName = "template.profilev1.contact.verification"

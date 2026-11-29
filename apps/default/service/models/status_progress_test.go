@@ -5,6 +5,7 @@ import (
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"github.com/pitabwire/frame/v3/data"
+	"github.com/rs/xid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,4 +76,22 @@ func TestNewInitialStatus(t *testing.T) {
 	in.ID = "n2"
 	require.Equal(t, int32(commonv1.STATUS_UNKNOWN), NewInitialStatus(in).Status)
 	require.NotEqual(t, InitialStatusID("n1"), InitialStatusID("n2"))
+}
+
+// The initial status id is a valid xid (frame derives created_at from it), deterministic,
+// distinct from the notification id, and carries the notification's time so it sorts with it.
+func TestInitialStatusIDIsDeterministicXID(t *testing.T) {
+	nid := xid.New().String()
+	id := InitialStatusID(nid)
+	require.Equal(t, id, InitialStatusID(nid))
+	require.NotEqual(t, nid, id)
+
+	parsed, err := xid.FromString(id)
+	require.NoError(t, err)
+	notification, err := xid.FromString(nid)
+	require.NoError(t, err)
+	require.Equal(t, notification.Time(), parsed.Time())
+
+	_, err = xid.FromString(InitialStatusID("not-an-xid"))
+	require.NoError(t, err, "a non-xid notification id still yields a valid xid")
 }

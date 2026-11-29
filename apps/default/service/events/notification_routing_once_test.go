@@ -1,6 +1,7 @@
 package events
 
 import (
+	"context"
 	"sync"
 	"testing"
 
@@ -130,5 +131,38 @@ func (s *SaveOrderingSuite) Test_LateFailureAfterSuccessSpawnsNoFallback() {
 		require.NoError(t, handler.Execute(ctx, failed))
 
 		require.Empty(t, rec.emitted[NotificationSaveEvent], "no fallback for a delivered notification")
+	})
+}
+
+// laneEvents records whether each emit ran on the priority lane.
+type laneEvents struct {
+	recordingEvents
+	priority map[string][]bool
+}
+
+func (l *laneEvents) Emit(ctx context.Context, name string, payload any) error {
+	l.mu.Lock()
+	if l.priority == nil {
+		l.priority = map[string][]bool{}
+	}
+	l.priority[name] = append(l.priority[name], IsPriorityLane(ctx))
+	l.mu.Unlock()
+	return l.recordingEvents.Emit(ctx, name, payload)
+}
+
+// The fallback send scheduled by a failure on the priority lane stays on the lane.
+func (s *SaveOrderingSuite) Test_FallbackOfPrioritySendKeepsLane() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, repos := s.createRepos(t, dep)
+		n := released(outboundNotification(ctx))
+		n.NotificationType = models.RouteTypeWhatsAppForm
+		require.NoError(t, NewNotificationSave(ctx, &recordingEvents{}, repos.notifications, repos.statuses).Execute(ctx, n))
+
+		failed := newStatus(ctx, n, commonv1.STATE_INACTIVE, commonv1.STATUS_FAILED, "")
+		failed.Extra = data.JSONMap{models.StatusExtraFallbackChannel: models.RouteTypeSMSForm}
+		rec := &laneEvents{}
+		require.NoError(t, NewNotificationStatusSave(ctx, rec, repos.notifications, repos.statuses).
+			Execute(WithPriorityLane(ctx), failed))
+		require.Equal(t, []bool{true}, rec.priority[NotificationSaveEvent])
 	})
 }

@@ -97,6 +97,7 @@ func (s *NotificationOutRouteTestSuite) createRepos(t *testing.T, depOpts *defin
 	cfg.DatabaseReplicaURL = []string{testDS.String()}
 
 	ctx, svc := frame.NewServiceWithContext(ctx, frame.WithConfig(&cfg), frame.WithDatastore(), frametests.WithNoopDriver())
+	t.Cleanup(func() { svc.Stop(context.Background()) })
 	svc.Init(ctx)
 	dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 
@@ -150,7 +151,7 @@ func (s *NotificationOutRouteTestSuite) Test_ProfileOnlyRecipientRoutesByProfile
 				require.NoError(t, notificationRepo.Create(ctx, n))
 
 				rec := &recordingEvents{}
-				handler := NewNotificationOutRoute(ctx, rec, &profilesByID{profiles: profiles}, notificationRepo, routeRepo)
+				handler := NewNotificationOutRoute(ctx, rec, &profilesByID{profiles: profiles}, notificationRepo, routeRepo, nil)
 				id := n.GetID()
 				require.NoError(t, handler.Execute(ctx, &id))
 

@@ -2,12 +2,14 @@ package models
 
 import (
 	"context"
+	"crypto/sha256"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/frame/v3/data"
+	"github.com/rs/xid"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -271,9 +273,18 @@ type NotificationStatus struct {
 }
 
 // InitialStatusID is the id of a notification's first status, derived from the
-// notification id so a redelivered save finds the status it already wrote.
+// notification id so a redelivered save finds the status it already wrote. It is a valid
+// xid (frame derives created_at from ids): the notification's 4-byte timestamp, so it
+// sorts with the notification, followed by 8 bytes of a hash of the notification id.
 func InitialStatusID(notificationID string) string {
-	return utility.DeterministicID("st", notificationID)
+	var raw [12]byte
+	sum := sha256.Sum256([]byte("initial-status:" + notificationID))
+	copy(raw[:], sum[:])
+	if parent, err := xid.FromString(notificationID); err == nil {
+		copy(raw[:4], parent[:4])
+	}
+	id, _ := xid.FromBytes(raw[:]) // 12 bytes always form an xid
+	return id.String()
 }
 
 // NewInitialStatus is the status a notification is created with: queued for an outbound

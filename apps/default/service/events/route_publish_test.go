@@ -56,6 +56,7 @@ func (s *RoutePublishSuite) createEnv(t *testing.T, depOpts *definition.Dependen
 	cfg.DatabaseReplicaURL = []string{testDS.String()}
 
 	ctx, svc := frame.NewServiceWithContext(ctx, frame.WithConfig(&cfg), frame.WithDatastore(), frametests.WithNoopDriver())
+	t.Cleanup(func() { svc.Stop(context.Background()) })
 	svc.Init(ctx)
 	dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 	require.NoError(t, repository.Migrate(ctx, svc.DatastoreManager(), "../../migrations/0001"))

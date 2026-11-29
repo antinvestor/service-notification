@@ -142,6 +142,7 @@ func (bs *BaseTestSuite) createService(
 		frame.WithConfig(&cfg),
 		frame.WithDatastore(),
 		frametests.WithNoopDriver())
+	t.Cleanup(func() { svc.Stop(context.Background()) })
 
 	profileCli, tenancyCli := NewPeerClients(t)
 
@@ -165,7 +166,7 @@ func (bs *BaseTestSuite) createService(
 		events.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 		events.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 		events.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli),
-		events.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
+		events.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, notificationStatusRepo),
 		events.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli, notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)))...)
 
 	// Get absolute path to migrations directory using source file location
@@ -230,6 +231,7 @@ func (bs *BaseTestSuite) restrictedDS(t *testing.T, ownerDS data.DSN) (data.DSN,
 	cfg.DatabaseReplicaURL = []string{ownerDS.String()}
 
 	ctx, owner := frame.NewServiceWithContext(ctx, frame.WithConfig(&cfg), frame.WithDatastore(), frametests.WithNoopDriver())
+	t.Cleanup(func() { owner.Stop(context.Background()) })
 	owner.Init(ctx)
 	require.NoError(t, repository.Migrate(ctx, owner.DatastoreManager(), "../../migrations/0001"))
 	require.NoError(t, owner.Run(ctx, ""))
