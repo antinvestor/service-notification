@@ -346,3 +346,9 @@ func TestWithOrganizer(t *testing.T) {
 		require.False(t, ok)
 	})
 }
+
+func TestNormalizeNewlines(t *testing.T) {
+	require.Equal(t, "A\r\nB\r\nC\r\nD\r\n", string(NormalizeNewlines([]byte("A\nB\r\nC\rD\n"))))
+	require.Equal(t, sampleICS, string(NormalizeNewlines([]byte(sampleICS))), "CRLF input is unchanged")
+	require.Equal(t, "A\r\n B\r\n", string(NormalizeNewlines([]byte("A\n B\n"))), "folding survives")
+}

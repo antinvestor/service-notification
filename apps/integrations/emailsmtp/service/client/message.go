@@ -35,8 +35,9 @@ type outboundEmail struct {
 // calendar that cannot be attached is dropped and the email still goes out, as it did
 // before attachments were supported.
 //
-// Every calendar is made to come from the sender (its ORGANIZER is replaced by the
-// sender address) and invites without attendees get the recipient as attendee.
+// Every calendar's line endings are normalised to CRLF, then it is made to come from the
+// sender (its ORGANIZER is replaced by the sender address), and invites without
+// attendees get the recipient as attendee.
 func attachmentsFor(ctx context.Context, n *notificationv1.Notification, sender, recipient *commonv1.ContactLink) []attachment.Attachment {
 	if !attachment.Trusted(n.GetExtras().AsMap()) {
 		return nil
@@ -51,7 +52,7 @@ func attachmentsFor(ctx context.Context, n *notificationv1.Notification, sender,
 	out := make([]attachment.Attachment, 0, len(prepared))
 	for _, a := range prepared {
 		if a.IsCalendar() {
-			data, ok := attachment.WithOrganizer(a.Data, sender.GetDetail(), sender.GetProfileName())
+			data, ok := attachment.WithOrganizer(attachment.NormalizeNewlines(a.Data), sender.GetDetail(), sender.GetProfileName())
 			if !ok {
 				log.WithField("filename", a.Filename).Warn("calendar cannot be sent from the sender address, sending without it")
 				continue

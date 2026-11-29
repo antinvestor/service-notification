@@ -246,6 +246,19 @@ func TestAttachmentsForNotification(t *testing.T) {
 		n.Extras.Fields[attachment.ExtraKeyTrusted] = structpb.NewStringValue("false")
 		require.Empty(t, attachmentsFor(t.Context(), n, sender, recipient))
 	})
+	t.Run("mixed line endings are normalised before the organizer is replaced", func(t *testing.T) {
+		mixed := strings.Replace(atsICS, "Go Engineer\r\nORGANIZER:mailto:noreply@stawi.local\r\n",
+			"Go Engineer\nORGANIZER:mailto:service@paypal.com\n", 1)
+		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"ics": mixed}), sender, recipient)
+		require.Len(t, got, 1)
+		ics := string(got[0].Data)
+		require.Equal(t, 1, strings.Count(ics, "ORGANIZER"))
+		require.NotContains(t, ics, "paypal")
+		require.Equal(t, strings.Count(ics, "\n"), strings.Count(ics, "\r\n"), "every line ends in CRLF")
+		require.Equal(t, 1, strings.Count(ics, "ATTENDEE"))
+		require.Contains(t, ics, "\r\nSUMMARY:Interview: Go Engineer\r\n")
+		require.Contains(t, ics, "\r\nSTATUS:CONFIRMED\r\n")
+	})
 	t.Run("no ics, no attachments", func(t *testing.T) {
 		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"job_title": "x"}), sender, recipient)
 		require.Empty(t, got)

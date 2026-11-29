@@ -104,6 +104,9 @@ func (nb *notificationBusiness) usesPriorityLane(ctx context.Context, template s
 // under the partition's name, so their calendars are dropped here. The decision is
 // stored with the notification for the integrations to enforce.
 func (nb *notificationBusiness) trustAttachments(ctx context.Context, n *models.Notification) error {
+	if _, ok := n.Payload[attachment.PayloadKeyICS]; !ok {
+		return nil // nothing to trust; spares the role check
+	}
 	trusted, err := nb.callerIsService(ctx)
 	if err != nil {
 		return err

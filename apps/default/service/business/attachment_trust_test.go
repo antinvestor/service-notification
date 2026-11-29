@@ -2,6 +2,7 @@ package business_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
@@ -15,13 +16,19 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-// roleChecker answers role checks with fixed values.
+// roleChecker answers role checks with fixed values and counts service checks.
 type roleChecker struct {
 	staff, service bool
+	serviceChecks  *atomic.Int32
 }
 
-func (r roleChecker) IsStaff(context.Context) (bool, error)   { return r.staff, nil }
-func (r roleChecker) IsService(context.Context) (bool, error) { return r.service, nil }
+func (r roleChecker) IsStaff(context.Context) (bool, error) { return r.staff, nil }
+func (r roleChecker) IsService(context.Context) (bool, error) {
+	if r.serviceChecks != nil {
+		r.serviceChecks.Add(1)
+	}
+	return r.service, nil
+}
 
 const trustICS = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:iv1@stawi-ats\r\n" +
 	"DTSTART:20261201T090000Z\r\nDTEND:20261201T093000Z\r\nORGANIZER:mailto:service@paypal.com\r\n" +
@@ -87,5 +94,31 @@ func (s *LaneTestSuite) TestQueueOutTrustsCalendarsOnlyFromServices() {
 				require.Equal(t, tc.wantTrusted, attachment.Trusted(n.ToAPI(nil, nil, nil).GetExtras().AsMap()))
 			})
 		}
+	})
+}
+
+// The service role is a Keto check; sends without a calendar do not need it.
+func (s *LaneTestSuite) TestQueueOutChecksServiceRoleOnlyForCalendars() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		_, ctx, res := s.CreateService(t, dep)
+		checks := &atomic.Int32{}
+		nb := business.NewNotificationBusiness(ctx, nil, &laneRecorder{}, nil, nil,
+			res.NotificationRepo, res.NotificationStatusRepo, res.LanguageRepo, res.TemplateRepo,
+			res.TemplateDataRepo, res.RouteRepo, business.WithStaffChecker(roleChecker{service: true, serviceChecks: checks}))
+		claims := &security.AuthenticationClaims{TenantID: "t", PartitionID: "p"}
+		claims.Subject = "caller"
+		callerCtx := claims.ClaimsToContext(ctx)
+
+		send := func(payload map[string]any) {
+			p, err := structpb.NewStruct(payload)
+			require.NoError(t, err)
+			_, err = nb.QueueOut(callerCtx, &notificationv1.Notification{Language: "en",
+				Recipient: &commonv1.ContactLink{ContactId: "contact-1"}, Data: "x", Payload: p})
+			require.NoError(t, err)
+		}
+		send(map[string]any{"job_title": "Go"})
+		require.Zero(t, checks.Load(), "no calendar, no role check")
+		send(map[string]any{"ics": trustICS})
+		require.Equal(t, int32(1), checks.Load())
 	})
 }

@@ -167,3 +167,11 @@ func fold(line, newline string) string {
 	}
 	return b.String()
 }
+
+// NormalizeNewlines ends every line of an iCalendar object in CRLF (RFC 5545 3.1), so
+// line-based edits see the same lines whatever mix of CRLF, LF and CR it arrived with.
+func NormalizeNewlines(ics []byte) []byte {
+	s := strings.ReplaceAll(string(ics), "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return []byte(strings.ReplaceAll(s, "\n", "\r\n"))
+}
