@@ -176,15 +176,6 @@ const Notification$json = {
       '6': '.notification.v1.PRIORITY',
       '10': 'priority'
     },
-    {
-      '1': 'attachments',
-      '3': 17,
-      '4': 3,
-      '5': 11,
-      '6': '.notification.v1.Attachment',
-      '8': {},
-      '10': 'attachments'
-    },
   ],
 };
 
@@ -201,29 +192,7 @@ final $typed_data.Uint8List notificationDescriptor = $convert.base64Decode(
     'ZV9pZBgNIAEoCUIeukgb2AEBchYQAxgoMhBbMC05YS16Xy1dezMsNDB9Ugdyb3V0ZUlkEjkKBn'
     'N0YXR1cxgOIAEoCzIZLmNvbW1vbi52MS5TdGF0dXNSZXNwb25zZUIGukgD2AEDUgZzdGF0dXMS'
     'LwoGZXh0cmFzGA8gASgLMhcuZ29vZ2xlLnByb3RvYnVmLlN0cnVjdFIGZXh0cmFzEjUKCHByaW'
-    '9yaXR5GBAgASgOMhkubm90aWZpY2F0aW9uLnYxLlBSSU9SSVRZUghwcmlvcml0eRJHCgthdHRh'
-    'Y2htZW50cxgRIAMoCzIbLm5vdGlmaWNhdGlvbi52MS5BdHRhY2htZW50Qgi6SAWSAQIQBVILYX'
-    'R0YWNobWVudHM=');
-
-@$core.Deprecated('Use attachmentDescriptor instead')
-const Attachment$json = {
-  '1': 'Attachment',
-  '2': [
-    {'1': 'filename', '3': 1, '4': 1, '5': 9, '8': {}, '10': 'filename'},
-    {'1': 'content_type', '3': 2, '4': 1, '5': 9, '8': {}, '10': 'contentType'},
-    {'1': 'data', '3': 3, '4': 1, '5': 12, '8': {}, '10': 'data'},
-    {'1': 'inline', '3': 4, '4': 1, '5': 8, '10': 'inline'},
-    {'1': 'content_id', '3': 5, '4': 1, '5': 9, '8': {}, '10': 'contentId'},
-  ],
-};
-
-/// Descriptor for `Attachment`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List attachmentDescriptor = $convert.base64Decode(
-    'CgpBdHRhY2htZW50Ej4KCGZpbGVuYW1lGAEgASgJQiK6SB9yHRABGP8BMhZeW14vXFxceDAwLV'
-    'x4MWZceDdmXSskUghmaWxlbmFtZRItCgxjb250ZW50X3R5cGUYAiABKAlCCrpIB3IFEAEY/wFS'
-    'C2NvbnRlbnRUeXBlEh8KBGRhdGEYAyABKAxCC7pICHoGEAEYgIAgUgRkYXRhEhYKBmlubGluZR'
-    'gEIAEoCFIGaW5saW5lEkIKCmNvbnRlbnRfaWQYBSABKAlCI7pIINgBAXIbMhleW0EtWmEtejAt'
-    'OS5fQCstXXsxLDEyOH0kUgljb250ZW50SWQ=');
+    '9yaXR5GBAgASgOMhkubm90aWZpY2F0aW9uLnYxLlBSSU9SSVRZUghwcmlvcml0eQ==');
 
 @$core.Deprecated('Use searchResponseDescriptor instead')
 const SearchResponse$json = {
@@ -520,7 +489,6 @@ const $core.Map<$core.String, $core.Map<$core.String, $core.dynamic>>
   '.google.protobuf.Value': $0.Value$json,
   '.google.protobuf.ListValue': $0.ListValue$json,
   '.common.v1.StatusResponse': $1.StatusResponse$json,
-  '.notification.v1.Attachment': Attachment$json,
   '.notification.v1.SendResponse': SendResponse$json,
   '.notification.v1.ReleaseRequest': ReleaseRequest$json,
   '.notification.v1.ReleaseResponse': ReleaseResponse$json,

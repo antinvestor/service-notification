@@ -1,6 +1,6 @@
 name: antinvestor_api_notification
 description: Dart client library for Ant Investor Notification Service
-version: 2.1.0
+version: 2.0.0
 repository: https://github.com/antinvestor/service-notification
 homepage: https://github.com/antinvestor/service-notification
 issue_tracker: https://github.com/antinvestor/service-notification/issues
