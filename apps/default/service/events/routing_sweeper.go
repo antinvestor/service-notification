@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
@@ -19,9 +20,9 @@ const (
 	// DefaultRoutingSweepMaxAge bounds how old a release the sweeper acts on: rows left
 	// unrouted long ago (before the routing markers existed) are never sent.
 	DefaultRoutingSweepMaxAge = time.Hour
-	// maxRoutingAttempts is how many claims a notification gets before the sweeper fails
-	// it (step "routing") instead of routing it again.
-	maxRoutingAttempts    = 3
+	// maxRoutingAttempts is how many routing steps a notification gets before the
+	// sweeper fails it (step "routing") instead of routing it again.
+	maxRoutingAttempts    = repository.MaxRoutingAttempts
 	routingSweepBatch     = 200
 	routingSweeperSubject = "service-notification-routing-sweeper"
 )
@@ -105,12 +106,22 @@ func (s *RoutingSweeper) Sweep(ctx context.Context) (int, error) {
 	return routed, nil
 }
 
-// giveUp fails a notification whose routing lapsed maxRoutingAttempts times.
+// giveUp fails a notification whose routing lapsed maxRoutingAttempts times. Marking it
+// routed first stops a late routing step from delivering it; if the FAILED status cannot
+// be emitted the mark is undone, so the next sweep tries again.
+//
+// With a queue backlog longer than maxRoutingAttempts x the claim timeout, a notification
+// whose routing step is still waiting is failed here rather than delivered late.
 func (s *RoutingSweeper) giveUp(ctx context.Context, n *models.Notification) error {
-	ended, err := s.repo.MarkRouted(ctx, n.GetID(), nil)
+	marker, ended, err := s.repo.MarkRouted(ctx, n.GetID(), nil)
 	if err != nil || !ended {
 		return err
 	}
+	defer func() {
+		if err != nil {
+			_ = s.repo.UnmarkRouted(ctx, n.GetID(), marker)
+		}
+	}()
 	nStatus := &models.NotificationStatus{
 		NotificationID: n.GetID(),
 		State:          int32(commonv1.STATE_INACTIVE),
@@ -122,7 +133,23 @@ func (s *RoutingSweeper) giveUp(ctx context.Context, n *models.Notification) err
 	}
 	nStatus.GenID(ctx)
 	util.Log(ctx).WithField("notification_id", n.GetID()).Error("giving up routing notification")
-	return s.eventMan.Emit(ctx, NotificationStatusSaveEvent, nStatus)
+	err = s.eventMan.Emit(ctx, NotificationStatusSaveEvent, nStatus)
+	return err
+}
+
+// ValidateRoutingTiming checks that the sweep window outlasts every routing attempt, so a
+// notification is either routed or failed before the sweeper stops looking at it.
+func ValidateRoutingTiming(claimTimeout, sweepMaxAge time.Duration) error {
+	if claimTimeout <= 0 {
+		return fmt.Errorf("ROUTING_CLAIM_TIMEOUT must be positive, got %s", claimTimeout)
+	}
+	// The last routing attempt lapses, and the sweeper gives up, at about
+	// maxRoutingAttempts x claimTimeout after the release.
+	if need := time.Duration(maxRoutingAttempts) * claimTimeout; sweepMaxAge <= need {
+		return fmt.Errorf("ROUTING_SWEEP_MAX_AGE (%s) must exceed %d x ROUTING_CLAIM_TIMEOUT (%s)",
+			sweepMaxAge, maxRoutingAttempts, need)
+	}
+	return nil
 }
 
 // Run sweeps every interval until ctx ends.

@@ -28,7 +28,7 @@ type NotificationOutRoute struct {
 
 // NewNotificationOutRoute creates a new NotificationOutRoute event handler
 // stepRoutedForQueue is the status step the routing step records once it routed.
-const stepRoutedForQueue = "routed_for_queue"
+const stepRoutedForQueue = repository.StepRoutedForQueue
 
 func NewNotificationOutRoute(ctx context.Context, eventMan events.Manager, profileCli profilev1connect.ProfileServiceClient,
 	notificationRepo repository.NotificationRepository, routeRepo repository.RouteRepository) *NotificationOutRoute {
@@ -214,7 +214,7 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 	// Record the route and mark the notification routed in one conditional update: of
 	// several deliveries of this step (redelivery, a sweep after a long backlog) only the
 	// first gets here and hands it to delivery; the others stop.
-	marked, err := event.notificationRepo.MarkRouted(ctx, n.GetID(), routedColumns(n, updateColumns))
+	marker, marked, err := event.notificationRepo.MarkRouted(ctx, n.GetID(), routedColumns(n, updateColumns))
 	if err != nil {
 		logger.WithError(err).Error("could not save routed notification to db")
 		return err
@@ -227,6 +227,11 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 	err = event.eventMan.Emit(ctx, NotificationOutQueueEvent, n.GetID())
 	if err != nil {
 		logger.WithError(err).Error("could not queue out notification")
+		// Undo our mark so the redelivered step (or the sweeper, the claim still stands)
+		// routes it; otherwise the notification would be marked routed but never sent.
+		if unmarkErr := event.notificationRepo.UnmarkRouted(ctx, n.GetID(), marker); unmarkErr != nil {
+			logger.WithError(unmarkErr).Error("could not undo the routed mark; notification needs Release")
+		}
 		return err
 	}
 

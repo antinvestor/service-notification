@@ -25,11 +25,16 @@ type NotificationRepository interface {
 	// ReleaseAndClaim sets released_at and claims routing in one update. It reports false
 	// when the notification was already released.
 	ReleaseAndClaim(ctx context.Context, id string, at time.Time) (bool, error)
-	// UnclaimRouting hands a claim back after the routing emit failed.
+	// UnclaimRouting hands a claim back after the routing emit failed; the attempt does
+	// not count.
 	UnclaimRouting(ctx context.Context, id string) error
 	// MarkRouted sets routed_at, together with columns, only if no routing step or final
-	// status got there first. The winner proceeds; a duplicate routing step stops.
-	MarkRouted(ctx context.Context, id string, columns map[string]any) (bool, error)
+	// status got there first. The winner proceeds; a duplicate routing step stops. The
+	// returned marker identifies this mark for UnmarkRouted.
+	MarkRouted(ctx context.Context, id string, columns map[string]any) (time.Time, bool, error)
+	// UnmarkRouted undoes a MarkRouted whose next step could not be emitted, if the mark
+	// is still the one it set.
+	UnmarkRouted(ctx context.Context, id string, marker time.Time) error
 	// MoveStatus writes the status columns only while the notification still points at
 	// expectedStatusID. It never touches version, so other writers' version-checked
 	// updates are not invalidated.
@@ -96,10 +101,15 @@ func (repo *notificationRepository) conditionalUpdate(ctx context.Context, colum
 	return result.RowsAffected > 0, nil
 }
 
+// MaxRoutingAttempts is how many claims (routing steps emitted) a notification gets. Once
+// used up, claims fail and the sweeper fails the notification (step "routing").
+const MaxRoutingAttempts = 3
+
 func (repo *notificationRepository) ClaimRouting(ctx context.Context, id string, staleAfter time.Duration) (bool, error) {
 	return repo.conditionalUpdate(ctx, claimColumns(time.Now()),
-		"id = ? AND released_at IS NOT NULL AND routed_at IS NULL AND (routing_claimed_at IS NULL OR routing_claimed_at < ?)",
-		id, time.Now().Add(-staleAfter))
+		"id = ? AND released_at IS NOT NULL AND routed_at IS NULL AND routing_attempts < ? AND "+
+			"(routing_claimed_at IS NULL OR routing_claimed_at < ?)",
+		id, MaxRoutingAttempts, time.Now().Add(-staleAfter))
 }
 
 func claimColumns(at time.Time) map[string]any {
@@ -116,17 +126,27 @@ func (repo *notificationRepository) ReleaseAndClaim(ctx context.Context, id stri
 }
 
 func (repo *notificationRepository) UnclaimRouting(ctx context.Context, id string) error {
-	_, err := repo.conditionalUpdate(ctx, map[string]any{"routing_claimed_at": nil},
-		"id = ? AND routed_at IS NULL", id)
+	_, err := repo.conditionalUpdate(ctx, map[string]any{
+		"routing_claimed_at": nil,
+		"routing_attempts":   gorm.Expr("GREATEST(routing_attempts - 1, 0)"),
+	}, "id = ? AND routed_at IS NULL AND routing_claimed_at IS NOT NULL", id)
 	return err
 }
 
-func (repo *notificationRepository) MarkRouted(ctx context.Context, id string, columns map[string]any) (bool, error) {
+func (repo *notificationRepository) MarkRouted(ctx context.Context, id string, columns map[string]any) (time.Time, bool, error) {
 	if columns == nil {
 		columns = map[string]any{}
 	}
-	columns["routed_at"] = time.Now()
-	return repo.conditionalUpdate(ctx, columns, "id = ? AND routed_at IS NULL", id)
+	// Microseconds, the column's precision, so UnmarkRouted can match the stored value.
+	marker := time.Now().UTC().Truncate(time.Microsecond)
+	columns["routed_at"] = marker
+	ok, err := repo.conditionalUpdate(ctx, columns, "id = ? AND routed_at IS NULL", id)
+	return marker, ok, err
+}
+
+func (repo *notificationRepository) UnmarkRouted(ctx context.Context, id string, marker time.Time) error {
+	_, err := repo.conditionalUpdate(ctx, map[string]any{"routed_at": nil}, "id = ? AND routed_at = ?", id, marker)
+	return err
 }
 
 func (repo *notificationRepository) MoveStatus(ctx context.Context, id, expectedStatusID string,
@@ -146,6 +166,12 @@ func (repo *notificationRepository) ListRoutingStuck(ctx context.Context, staleA
 	return stuck, err
 }
 
+// StepRoutedForQueue is the status step a routing step records once it routed.
+const StepRoutedForQueue = "routed_for_queue"
+
+// deliveryStartedStatuses are IN_PROCESS, FAILED and SUCCESSFUL.
+var deliveryStartedStatuses = []int32{2, 3, 4} //nolint:gochecknoglobals // query constant
+
 // RoutingStuckQuery selects released, unrouted notifications released between maxAge and
 // staleAfter ago whose routing was never claimed or was claimed more than staleAfter ago.
 // The idx_notifications_routing_pending partial index serves it.
@@ -155,5 +181,8 @@ func RoutingStuckQuery(db *gorm.DB, now time.Time, staleAfter, maxAge time.Durat
 		Where("released_at IS NOT NULL AND routed_at IS NULL AND released_at > ? AND released_at < ?",
 			now.Add(-maxAge), stale).
 		Where("(routing_claimed_at IS NULL OR routing_claimed_at < ?)", stale).
+		// Routed by a pod without the markers (rolling deploy): delivery already started.
+		Where("NOT EXISTS (SELECT 1 FROM notification_statuses s WHERE s.id = notifications.status_id AND "+
+			"(s.status IN ? OR s.extra->>'step' = ?))", deliveryStartedStatuses, StepRoutedForQueue).
 		Order("released_at ASC").Limit(limit)
 }

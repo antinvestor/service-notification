@@ -165,7 +165,7 @@ func (bs *BaseTestSuite) createService(
 		events.NewNotificationSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 		events.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 		events.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
-		events.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli),
+		events.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
 		events.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
 		events.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli, notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)))...)
 

@@ -26,14 +26,17 @@ type NotificationInQueue struct {
 	notificationRepo repository.NotificationRepository
 	languageRepo     repository.LanguageRepository
 	routeRepo        repository.RouteRepository
+	statusRepo       repository.NotificationStatusRepository
 }
 
 // NewNotificationInQueue creates a new NotificationInQueue event handler
 func NewNotificationInQueue(_ context.Context, qMan queue.Manager, eventMan events.Manager,
 	notificationRepo repository.NotificationRepository, languageRepo repository.LanguageRepository,
-	routeRepo repository.RouteRepository, profileCli profilev1connect.ProfileServiceClient) *NotificationInQueue {
+	routeRepo repository.RouteRepository, profileCli profilev1connect.ProfileServiceClient,
+	statusRepo repository.NotificationStatusRepository) *NotificationInQueue {
 
 	return &NotificationInQueue{
+		statusRepo:       statusRepo,
 		qMan:             qMan,
 		eventMan:         eventMan,
 		profileCli:       profileCli,
@@ -70,6 +73,15 @@ func (e *NotificationInQueue) Execute(ctx context.Context, payload any) error {
 	if err != nil {
 		logger.WithError(err).Error("could not get notification from db")
 		return err
+	}
+
+	// A redelivered or duplicated delivery step must not publish again once delivery
+	// started (also for notifications routed by a pod without the routed marker).
+	if started, startErr := deliveryStarted(ctx, e.statusRepo, n); startErr != nil {
+		return startErr
+	} else if started {
+		logger.Debug("delivery already started, skipping duplicate")
+		return nil
 	}
 
 	// Inbound consumers receive the same wire format integrations do for outbound:
@@ -131,4 +143,20 @@ func (e *NotificationInQueue) Execute(ctx context.Context, payload any) error {
 
 	logger.Debug("event handler completed successfully")
 	return nil
+}
+
+// deliveryStarted reports whether the notification's current status shows its delivery
+// started (in process, or final).
+func deliveryStarted(ctx context.Context, statusRepo repository.NotificationStatusRepository, n *models.Notification) (bool, error) {
+	if statusRepo == nil || n.StatusID == "" {
+		return false, nil
+	}
+	st, err := statusRepo.GetByID(ctx, n.StatusID)
+	if err != nil {
+		if data.ErrorIsNoRows(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return st.DeliveryStarted(), nil
 }

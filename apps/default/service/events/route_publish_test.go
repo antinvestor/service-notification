@@ -141,7 +141,7 @@ func (s *RoutePublishSuite) Test_InQueuePublishToRoute() {
 				require.NoError(t, env.notifications.Create(ctx, n))
 
 				rec := &recordingEvents{}
-				handler := NewNotificationInQueue(ctx, env.qMan, rec, env.notifications, env.languages, tt.routes, nil)
+				handler := NewNotificationInQueue(ctx, env.qMan, rec, env.notifications, env.languages, tt.routes, nil, nil)
 				before := sink.count()
 				id := n.GetID()
 				err := handler.Execute(ctx, &id)
@@ -194,7 +194,7 @@ func (s *RoutePublishSuite) Test_UninitialisableRouteFailsAfterBoundedAttempts()
 		require.NoError(t, env.notifications.Create(ctx, n))
 
 		rec := &recordingEvents{}
-		handler := NewNotificationInQueue(ctx, env.qMan, rec, env.notifications, env.languages, env.routes, nil)
+		handler := NewNotificationInQueue(ctx, env.qMan, rec, env.notifications, env.languages, env.routes, nil, nil)
 		id := n.GetID()
 
 		for attempt := 1; attempt < maxRoutePublisherAttempts; attempt++ {

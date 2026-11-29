@@ -37,6 +37,8 @@ type saveRepos struct {
 	statuses      repository.NotificationStatusRepository
 	routes        repository.RouteRepository
 	templates     repository.TemplateRepository
+	// migrate runs the service migrations again.
+	migrate func() error
 }
 
 func (s *SaveOrderingSuite) createRepos(t *testing.T, depOpts *definition.DependencyOption) (context.Context, saveRepos) {
@@ -68,6 +70,9 @@ func (s *SaveOrderingSuite) createRepos(t *testing.T, depOpts *definition.Depend
 		statuses:      repository.NewNotificationStatusRepository(ctx, dbPool, svc.WorkManager()),
 		routes:        repository.NewRouteRepository(ctx, dbPool, svc.WorkManager()),
 		templates:     repository.NewTemplateRepository(ctx, dbPool, svc.WorkManager()),
+		migrate: func() error {
+			return repository.Migrate(ctx, svc.DatastoreManager(), "../../migrations/0001")
+		},
 	}
 }
 
@@ -156,7 +161,7 @@ func (s *SaveOrderingSuite) Test_SaveRedelivery() {
 					stored, getErr := repos.notifications.GetByID(ctx, n.GetID())
 					require.NoError(t, getErr)
 					// A routing step ran and marked it routed.
-					marked, markErr := repos.notifications.MarkRouted(ctx, stored.GetID(), nil)
+					_, marked, markErr := repos.notifications.MarkRouted(ctx, stored.GetID(), nil)
 					require.NoError(t, markErr)
 					require.True(t, marked)
 				}

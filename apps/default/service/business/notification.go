@@ -97,6 +97,15 @@ func (nb *notificationBusiness) usesPriorityLane(ctx context.Context, template s
 	return claims != nil && claims.IsInternalSystem()
 }
 
+// routingContext puts the routing of n on the priority lane when the caller is an
+// internal service and n uses a priority template, as QueueOut does.
+func (nb *notificationBusiness) routingContext(ctx context.Context, n *models.Notification) context.Context {
+	if nb.usesPriorityLane(ctx, nb.templateName(ctx, n.TemplateID)) {
+		return events.WithPriorityLane(ctx)
+	}
+	return ctx
+}
+
 // templateName returns the name of the template with the given id, or "" when there is
 // none or it cannot be read.
 func (nb *notificationBusiness) templateName(ctx context.Context, templateID string) string {
@@ -343,7 +352,7 @@ func (nb *notificationBusiness) Release(ctx context.Context, releaseReq *notific
 					return claimErr
 				}
 				if claimed {
-					if err = nb.eventsMan.Emit(ctx, events.NotificationOutRouteEvent, n.GetID()); err != nil {
+					if err = nb.eventsMan.Emit(nb.routingContext(ctx, n), events.NotificationOutRouteEvent, n.GetID()); err != nil {
 						_ = nb.notificationRepo.UnclaimRouting(ctx, n.GetID())
 						logger.WithError(err).WithField("notification_id", n.GetID()).Warn("could not re-emit notification out route")
 						return err
@@ -372,7 +381,7 @@ func (nb *notificationBusiness) Release(ctx context.Context, releaseReq *notific
 				continue
 			}
 
-			err = nb.eventsMan.Emit(ctx, events.NotificationOutRouteEvent, n.GetID())
+			err = nb.eventsMan.Emit(nb.routingContext(ctx, n), events.NotificationOutRouteEvent, n.GetID())
 			if err != nil {
 				// The claim lapses after the routing lease; the sweeper routes it then.
 				logger.WithError(err).WithField("notification_id", n.GetID()).Warn("could not emit notification out route")

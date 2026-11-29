@@ -127,6 +127,10 @@ func main() {
 	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness)
 
 	// Runtime only — permission manifests publish on the setup Job path above.
+	if timingErr := events2.ValidateRoutingTiming(cfg.RoutingClaimTimeout, cfg.RoutingSweepMaxAge); timingErr != nil {
+		log.WithError(timingErr).Fatal("invalid routing configuration")
+	}
+
 	// Routes released notifications whose routing claim lapsed (a pod died between the
 	// claim and the routing emit). Every replica sweeps; the claim routes each one once.
 	sweeper := events2.NewRoutingSweeper(evtsMan, notificationRepo, cfg.RoutingClaimTimeout,
@@ -150,7 +154,7 @@ func main() {
 				events2.WithRoutingLease(cfg.RoutingClaimTimeout)),
 			events2.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 			events2.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
-			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli),
+			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
 			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
 			events2.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli,
 				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)),

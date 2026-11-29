@@ -30,11 +30,11 @@ func countID(rec *recordingEvents, id string) int {
 	return c
 }
 
-func crashAfterClaim(ctx context.Context, t *testing.T, repos saveRepos, n *models.Notification, lease time.Duration) {
+func crashAfterClaim(ctx context.Context, t *testing.T, repos saveRepos, n *models.Notification) {
 	t.Helper()
 	func() {
 		defer func() { _ = recover() }()
-		_ = NewNotificationSave(ctx, &panicOnRoute{}, repos.notifications, repos.statuses, WithRoutingLease(lease)).Execute(ctx, n)
+		_ = NewNotificationSave(ctx, &panicOnRoute{}, repos.notifications, repos.statuses).Execute(ctx, n)
 	}()
 }
 
@@ -168,7 +168,7 @@ func (s *SaveOrderingSuite) Test_SweeperGivesUpAfterMaxAttempts() {
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
 		ctx, repos := s.createRepos(t, dep)
 		n := released(outboundNotification(ctx))
-		crashAfterClaim(ctx, t, repos, n, DefaultRoutingClaimTimeout)
+		crashAfterClaim(ctx, t, repos, n)
 
 		total := 0
 		var statuses []*models.NotificationStatus
@@ -195,7 +195,7 @@ func (s *SaveOrderingSuite) Test_ConcurrentSweepersRouteOnce() {
 		var ids []string
 		for range 40 {
 			n := released(outboundNotification(ctx))
-			crashAfterClaim(ctx, t, repos, n, DefaultRoutingClaimTimeout)
+			crashAfterClaim(ctx, t, repos, n)
 			backdate(ctx, t, repos, n.GetID(), DefaultRoutingClaimTimeout+time.Minute)
 			ids = append(ids, n.GetID())
 		}
@@ -234,7 +234,7 @@ func (s *SaveOrderingSuite) Test_SweptPrioritySendKeepsLane() {
 		require.NoError(t, err)
 		n := released(outboundNotification(ctx))
 		n.TemplateID = tmpl.GetID()
-		crashAfterClaim(ctx, t, repos, n, DefaultRoutingClaimTimeout)
+		crashAfterClaim(ctx, t, repos, n)
 		backdate(ctx, t, repos, n.GetID(), DefaultRoutingClaimTimeout+time.Minute)
 
 		rec := &laneEvents{}

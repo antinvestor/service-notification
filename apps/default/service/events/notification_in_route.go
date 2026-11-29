@@ -114,7 +114,7 @@ func (e *NotificationInRoute) Execute(ctx context.Context, payload any) error {
 
 	// Record the route and mark the notification routed in one conditional update; a
 	// duplicate delivery of this step stops here instead of delivering twice.
-	marked, err := e.notificationRepo.MarkRouted(ctx, n.GetID(), map[string]any{
+	marker, marked, err := e.notificationRepo.MarkRouted(ctx, n.GetID(), map[string]any{
 		"route_id": n.RouteID, "notification_type": n.NotificationType,
 	})
 	if err != nil {
@@ -129,6 +129,10 @@ func (e *NotificationInRoute) Execute(ctx context.Context, payload any) error {
 	err = e.eventMan.Emit(ctx, NotificationInQueueEvent, n.GetID())
 	if err != nil {
 		logger.WithError(err).Error("could not queue out notification")
+		// Undo our mark so the redelivered step (or the sweeper) routes it.
+		if unmarkErr := e.notificationRepo.UnmarkRouted(ctx, n.GetID(), marker); unmarkErr != nil {
+			logger.WithError(unmarkErr).Error("could not undo the routed mark; notification needs Release")
+		}
 		return err
 	}
 
