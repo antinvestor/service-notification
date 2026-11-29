@@ -74,16 +74,47 @@ func (s readerScope) visible(n *models.Notification) bool {
 	return !s.recipientOnly || n.RecipientProfileID == s.profileID
 }
 
-// sensitiveTemplateIDs resolves the sensitive template names to ids.
-func (nb *notificationBusiness) sensitiveTemplateIDs(ctx context.Context) map[string]struct{} {
+// sensitiveTemplateIDs resolves the sensitive template names to the ids of every
+// template row with those names, in every partition. A send stores the id QueueOut
+// resolved for its sender (often a root-partition row the reader's partition cannot
+// see), so resolving under the reader's tenancy would miss it.
+func (nb *notificationBusiness) sensitiveTemplateIDs(ctx context.Context) (map[string]struct{}, error) {
 	ids := make(map[string]struct{}, len(nb.sensitiveTemplates))
-	for name := range nb.sensitiveTemplates {
-		ids[name] = struct{}{} // notifications saved before the id lookup carry the name
-		if t, err := nb.templateRepo.GetByName(ctx, name); err == nil && t != nil {
-			ids[t.GetID()] = struct{}{}
-		}
+	if len(nb.sensitiveTemplates) == 0 {
+		return ids, nil
 	}
-	return ids
+	names := make([]string, 0, len(nb.sensitiveTemplates))
+	for name := range nb.sensitiveTemplates {
+		names = append(names, name)
+		ids[name] = struct{}{} // notifications saved without an id lookup carry the name
+	}
+	found, err := nb.templateRepo.IDsByName(ctx, names...)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range found {
+		ids[id] = struct{}{}
+	}
+	return ids, nil
+}
+
+// sensitiveFilter returns the AND filter that keeps sensitive notifications out of
+// content-matching searches for a reader who may not see their content: matching
+// payload keys or message text would confirm a guessed code without returning it.
+// Lookups by id or other metadata still find them (redacted).
+func (s readerScope) sensitiveFilter(sensitive map[string]struct{}, and, or map[string]any) (string, []string, bool) {
+	if s.seesSensitive || len(sensitive) == 0 {
+		return "", nil, false
+	}
+	_, payloadFilter := and[payloadFilterClause]
+	if !payloadFilter && len(or) == 0 {
+		return "", nil, false
+	}
+	ids := make([]string, 0, len(sensitive))
+	for id := range sensitive {
+		ids = append(ids, id)
+	}
+	return "template_id NOT IN ?", ids, true
 }
 
 // redact removes the message content of a sensitive notification the caller is not the

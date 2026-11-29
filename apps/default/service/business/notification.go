@@ -483,7 +483,13 @@ func (nb *notificationBusiness) Search(ctx context.Context, searchQuery *commonv
 		// Overrides any recipient filter the caller sent.
 		andFilters["recipient_profile_id = ?"] = reader.profileID
 	}
-	sensitive := nb.sensitiveTemplateIDs(ctx)
+	sensitive, err := nb.sensitiveTemplateIDs(ctx)
+	if err != nil {
+		return err
+	}
+	if clause, ids, ok := reader.sensitiveFilter(sensitive, andFilters, orFilters); ok {
+		andFilters[clause] = ids
+	}
 	if len(andFilters) > 0 {
 		searchOpts = append(searchOpts, data.WithSearchFiltersAndByValue(andFilters))
 	}

@@ -6,6 +6,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/pool"
+	"github.com/pitabwire/frame/v3/tenancy"
 	"github.com/pitabwire/frame/v3/workerpool"
 )
 
@@ -14,6 +15,10 @@ type TemplateRepository interface {
 	// GetByName returns the template with the given name within the caller's tenancy.
 	// Returns gorm.ErrRecordNotFound when no such template exists.
 	GetByName(ctx context.Context, name string) (*models.Template, error)
+	// IDsByName returns the ids of every template with one of the names, in every
+	// partition. It bypasses tenancy: callers use it to recognise templates, never to
+	// return their content.
+	IDsByName(ctx context.Context, names ...string) ([]string, error)
 }
 
 type templateRepository struct {
@@ -37,4 +42,17 @@ func (tr *templateRepository) GetByName(ctx context.Context, name string) (*mode
 		return nil, err
 	}
 	return &template, nil
+}
+
+func (tr *templateRepository) IDsByName(ctx context.Context, names ...string) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	var ids []string
+	err := tr.Pool().DB(tenancy.WithSkipEnforcement(ctx), true).
+		Model(&models.Template{}).Where("name IN ?", names).Pluck("id", &ids).Error
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
 }

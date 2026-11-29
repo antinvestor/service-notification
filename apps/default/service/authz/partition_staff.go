@@ -7,10 +7,13 @@ import (
 	"github.com/pitabwire/frame/v3/security"
 )
 
-// StaffRoles are the roles that see every notification of their partition. The member
-// role holds notification_search and notification_status_view too (proto role
-// bindings), but a member only sees notifications addressed to them.
-var StaffRoles = []string{RoleOwner, RoleAdmin, RoleOperator, RoleViewer} //nolint:gochecknoglobals // role list
+// StaffRoles are the roles that see every notification of their partition (one-time
+// code content excepted). The member role holds notification_search and
+// notification_status_view too (proto role bindings), but a member only sees
+// notifications addressed to them. The service role is included: service principals
+// normally carry the internal role and see everything anyway, and one that holds the
+// service relation without it is treated like staff rather than like a member.
+var StaffRoles = []string{RoleOwner, RoleAdmin, RoleOperator, RoleViewer, RoleService} //nolint:gochecknoglobals // role list
 
 // StaffChecker answers whether the caller holds a staff role in the partition it acts in.
 type StaffChecker struct {

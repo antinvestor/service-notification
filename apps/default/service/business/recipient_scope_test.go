@@ -78,7 +78,8 @@ func (s *PartitionScopeSuite) TestMembersSeeOnlyTheirOwnNotifications() {
 		member := caller{name: "member", partition: scopePartition1, profile: alice, role: authz.RoleMember}
 		viewer := caller{name: "viewer", partition: scopePartition1, role: authz.RoleViewer}
 		service := caller{name: "service", internal: true, partition: scopePartition1}
-		for _, c := range []caller{member, viewer} {
+		serviceRole := caller{name: "service role without internal token", partition: scopePartition1, role: authz.RoleService}
+		for _, c := range []caller{member, viewer, serviceRole} {
 			s.seedRole(ctx, svc, c)
 		}
 
@@ -90,6 +91,8 @@ func (s *PartitionScopeSuite) TestMembersSeeOnlyTheirOwnNotifications() {
 			{caller: member, wantSeen: []*models.Notification{toAlice},
 				wantContent: map[string]bool{toAlice.GetID(): true}},
 			{caller: viewer, wantSeen: []*models.Notification{toAlice, toBob},
+				wantContent: map[string]bool{toAlice.GetID(): false, toBob.GetID(): false}},
+			{caller: serviceRole, wantSeen: []*models.Notification{toAlice, toBob},
 				wantContent: map[string]bool{toAlice.GetID(): false, toBob.GetID(): false}},
 			{caller: service, wantSeen: []*models.Notification{toAlice, toBob},
 				wantContent: map[string]bool{toAlice.GetID(): true, toBob.GetID(): true}},

@@ -38,6 +38,9 @@ const payloadKeyPrefix = "payload."
 
 var payloadKeyRE = regexp.MustCompile(`^[A-Za-z0-9_\-]{1,64}$`)
 
+// payloadFilterClause is the AND filter for payload keys.
+const payloadFilterClause = "payload @> ?::jsonb"
+
 const searchableClause = "searchable @@ websearch_to_tsquery('english', ?)"
 
 // notificationSearchFilters returns the AND filters (extras, id_query) and
@@ -71,7 +74,7 @@ func notificationSearchFilters(req *commonv1.SearchRequest) (and, or map[string]
 		if mErr != nil {
 			return nil, nil, connect.Errorf(connect.CodeInvalidArgument, "search extras: payload filter: %v", mErr)
 		}
-		and["payload @> ?::jsonb"] = string(doc)
+		and[payloadFilterClause] = string(doc)
 	}
 	if id := req.GetIdQuery(); id != "" {
 		and["id = ?"] = id
