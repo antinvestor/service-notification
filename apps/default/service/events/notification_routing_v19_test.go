@@ -137,7 +137,7 @@ func (s *SaveOrderingSuite) Test_MigrationBackfillFollowsStatus() {
 
 		// As before the migration: no markers, migration not applied.
 		require.NoError(t, db.Exec(`DROP INDEX IF EXISTS idx_notifications_routing_pending`).Error)
-		require.NoError(t, db.Exec(`ALTER TABLE notifications DROP COLUMN routing_claimed_at, DROP COLUMN routed_at, DROP COLUMN routing_attempts`).Error)
+		require.NoError(t, db.Exec(`ALTER TABLE notifications DROP COLUMN routing_claimed_at, DROP COLUMN routed_at, DROP COLUMN routing_attempts, DROP COLUMN routing_claimed`).Error)
 		require.NoError(t, db.Exec(`DELETE FROM migrations WHERE name LIKE '%routing_markers%'`).Error)
 		require.NoError(t, repos.migrate())
 
@@ -156,7 +156,7 @@ func (s *SaveOrderingSuite) Test_MigrationAddsColumnsUnderLockTimeout() {
 		ctx, repos := s.createRepos(t, dep)
 		db := repos.notifications.Pool().DB(ctx, false)
 		require.NoError(t, db.Exec(`DROP INDEX IF EXISTS idx_notifications_routing_pending`).Error)
-		require.NoError(t, db.Exec(`ALTER TABLE notifications DROP COLUMN routing_claimed_at, DROP COLUMN routed_at, DROP COLUMN routing_attempts`).Error)
+		require.NoError(t, db.Exec(`ALTER TABLE notifications DROP COLUMN routing_claimed_at, DROP COLUMN routed_at, DROP COLUMN routing_attempts, DROP COLUMN routing_claimed`).Error)
 		require.NoError(t, db.Exec(`DELETE FROM migrations WHERE name LIKE '%routing_markers%'`).Error)
 
 		holder := db.Begin()
@@ -263,7 +263,7 @@ func (s *SaveOrderingSuite) Test_MigrationDoesNotRewriteTable() {
 			require.NoError(t, repos.notifications.Create(ctx, released(outboundNotification(ctx))))
 		}
 		require.NoError(t, db.Exec(`DROP INDEX IF EXISTS idx_notifications_routing_pending`).Error)
-		require.NoError(t, db.Exec(`ALTER TABLE notifications DROP COLUMN routing_claimed_at, DROP COLUMN routed_at, DROP COLUMN routing_attempts`).Error)
+		require.NoError(t, db.Exec(`ALTER TABLE notifications DROP COLUMN routing_claimed_at, DROP COLUMN routed_at, DROP COLUMN routing_attempts, DROP COLUMN routing_claimed`).Error)
 		require.NoError(t, db.Exec(`DELETE FROM migrations WHERE name LIKE '%routing_markers%'`).Error)
 
 		var before, after int64
@@ -363,5 +363,45 @@ func (s *SaveOrderingSuite) Test_SweepFailsRowsPastTheWindow() {
 		require.Equal(t, attempted.GetID(), statuses[0].NotificationID)
 		require.Equal(t, "routing", statuses[0].Extra.GetString("step"))
 		require.Zero(t, countID(rec, legacy.GetID()))
+	})
+}
+
+// A queue outage longer than the sweep window: every emit failed and gave its attempt
+// back. The row must still end with a status (FAILED, step routing), not stay silently
+// unrouted.
+func (s *SaveOrderingSuite) Test_OutageLongerThanWindowIsNotStranded() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, repos := s.createRepos(t, dep)
+		n := released(outboundNotification(ctx))
+		require.Error(t, NewNotificationSave(ctx, &failOn{name: NotificationOutRouteEvent, n: 1},
+			repos.notifications, repos.statuses).Execute(ctx, n))
+		backdate(ctx, t, repos, n.GetID(), DefaultRoutingClaimTimeout+time.Minute)
+		_, err := NewRoutingSweeper(&failOn{name: NotificationOutRouteEvent, n: 1}, repos.notifications,
+			DefaultRoutingClaimTimeout).Sweep(ctx)
+		require.Error(t, err, "the queue is still down")
+
+		backdate(ctx, t, repos, n.GetID(), 2*time.Hour)
+		rec := &recordingEvents{}
+		_, err = NewRoutingSweeper(rec, repos.notifications, DefaultRoutingClaimTimeout).Sweep(ctx)
+		require.NoError(t, err)
+		statuses := rec.statuses()
+		require.Len(t, statuses, 1)
+		require.Equal(t, "routing", statuses[0].Extra.GetString("step"))
+	})
+}
+
+// A row past the window whose claim is fresh (a Release re-route in flight) is not failed.
+func (s *SaveOrderingSuite) Test_ExpiredRowWithFreshClaimIsNotFailed() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, repos := s.createRepos(t, dep)
+		n := released(outboundNotification(ctx))
+		crashAfterClaim(ctx, t, repos, n)
+		require.NoError(t, repos.notifications.Pool().DB(ctx, false).Exec(
+			"UPDATE notifications SET released_at = ?, routing_claimed_at = now() WHERE id = ?",
+			time.Now().Add(-2*time.Hour), n.GetID()).Error)
+		rec := &recordingEvents{}
+		_, err := NewRoutingSweeper(rec, repos.notifications, DefaultRoutingClaimTimeout).Sweep(ctx)
+		require.NoError(t, err)
+		require.Empty(t, rec.statuses())
 	})
 }

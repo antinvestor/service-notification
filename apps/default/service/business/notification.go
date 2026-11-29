@@ -118,12 +118,12 @@ func (nb *notificationBusiness) rerouteReleased(ctx context.Context, logger *uti
 }
 
 // routedBeforeMarkers reports whether n was routed by a version without the routing
-// markers: it has a route but was never claimed. The marker backfill only recognises
+// markers: never claimed, and it has a route or is ACTIVE/INACTIVE. The marker backfill only recognises
 // such rows by a delivery status, so one whose last status was the release
 // (ACTIVE/QUEUED) or that has none keeps routed_at empty. Release keeps the guard it
 // had before the markers and leaves it alone.
 func routedBeforeMarkers(n *models.Notification) bool {
-	if n.RoutingClaimedAt != nil || n.RoutedAt != nil {
+	if n.RoutingClaimed || n.RoutedAt != nil {
 		return false
 	}
 	state := commonv1.STATE(n.State)

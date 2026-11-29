@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/antinvestor/service-notification/apps/default/service/models"
@@ -55,7 +56,7 @@ func (repo *notificationStatusRepository) SetExtra(ctx context.Context, id strin
 	result := repo.Pool().DB(ctx, false).Model(&models.NotificationStatus{}).
 		Where("id = ?", id).UpdateColumns(map[string]any{"extra": extra, "modified_at": time.Now()})
 	if result.Error != nil {
-		return false, result.Error
+		return false, fmt.Errorf("set notification status extra: %w", result.Error)
 	}
 	return result.RowsAffected > 0, nil
 }

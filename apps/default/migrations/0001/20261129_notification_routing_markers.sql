@@ -4,6 +4,7 @@
 -- routed_at:          when a routing step handed the notification to delivery, or a
 --                     final status ended it. Set once; a duplicate routing step stops.
 -- routing_attempts:   number of routing steps emitted; the sweeper gives up after a few.
+-- routing_claimed:    routing was claimed at least once (false on rows from before).
 --
 -- The columns are added before AutoMigrate, under a lock timeout, by
 -- repository.addRoutingMarkerColumns; these statements only cover a database migrated
@@ -16,3 +17,4 @@ SET LOCAL lock_timeout = '10s';
 ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_claimed_at timestamptz;
 ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routed_at timestamptz;
 ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_attempts bigint NOT NULL DEFAULT 0;
+ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_claimed boolean NOT NULL DEFAULT false;

@@ -12,6 +12,7 @@ import (
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/frame/v3/security"
+	"github.com/pitabwire/frame/v3/tenancy"
 	"github.com/pitabwire/util"
 )
 
@@ -71,7 +72,7 @@ func NewRoutingSweeper(eventMan events.Manager, repo repository.NotificationRepo
 func (s *RoutingSweeper) Sweep(ctx context.Context) (int, error) {
 	var errs []error
 
-	expired, err := s.repo.ListRoutingExpired(ctx, s.maxAge, routingSweepBatch)
+	expired, err := s.repo.ListRoutingExpired(ctx, s.claimTimeout, s.maxAge, routingSweepBatch)
 	if err != nil {
 		errs = append(errs, err)
 	}
@@ -194,8 +195,12 @@ func (s *RoutingSweeper) Run(ctx context.Context, interval time.Duration) error 
 	}
 }
 
-// notificationContext acts as an internal service in the notification's partition, so
-// the routing events carry its tenancy.
+// notificationContext acts in the notification's partition: internal-service claims, so
+// the routing events carry its tenancy, and a system principal scoped to that partition
+// for database access. Secure tenancy modes refuse the claims' legacy internal Skip;
+// the scoped principal binds row-level security to the notification's partition
+// instead. A row without a tenant (none are written today) falls back to the global
+// system scope.
 func notificationContext(ctx context.Context, n *models.Notification) context.Context {
 	claims := &security.AuthenticationClaims{
 		TenantID:    n.TenantID,
@@ -204,5 +209,18 @@ func notificationContext(ctx context.Context, n *models.Notification) context.Co
 		Roles:       []string{security.ConstantSystemInternalRole},
 	}
 	claims.Subject = routingSweeperSubject
-	return claims.ClaimsToContext(ctx)
+	ctx = claims.ClaimsToContext(ctx)
+	if n.TenantID == "" {
+		return repository.SystemScope(ctx, "routing sweep")
+	}
+	var partitions []string
+	if n.PartitionID != "" {
+		partitions = []string{n.PartitionID}
+	}
+	return tenancy.WithSystemPrincipal(ctx, tenancy.SystemPrincipal{
+		ServiceName:  repository.SystemPrincipalService,
+		Reason:       "routing sweep",
+		TenantID:     n.TenantID,
+		PartitionIDs: partitions,
+	})
 }

@@ -171,3 +171,31 @@ func (s *LaneTestSuite) TestRetriedReleaseRoutesAfterEmitFailure() {
 		require.Equal(t, 1, routes)
 	})
 }
+
+// A send with a client route id whose routing emit failed (claim given back) is not a
+// legacy row: Release must route it.
+func (s *LaneTestSuite) TestReleaseRoutesClientRouteAfterEmitFailure() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		svc, ctx, res := s.CreateService(t, dep)
+		released := time.Now()
+		n := &models.Notification{OutBound: true, RecipientContactID: "contact-1", RouteID: "client-route", ReleasedAt: &released}
+		n.GenID(ctx)
+		failing := &failingRouteOnce{}
+		require.Error(t, events.NewNotificationSave(ctx, failing, res.NotificationRepo, res.NotificationStatusRepo).Execute(ctx, n))
+
+		rec := &laneRecorder{}
+		nb := business.NewNotificationBusiness(ctx, svc.WorkManager(), rec, nil, nil,
+			res.NotificationRepo, res.NotificationStatusRepo, res.LanguageRepo, res.TemplateRepo,
+			res.TemplateDataRepo, res.RouteRepo)
+		pipe, err := nb.Release(ctx, &notificationv1.ReleaseRequest{Id: []string{n.GetID()}})
+		require.NoError(t, err)
+		require.NoError(t, workerpool.ConsumeResultStream(ctx, pipe, func(*notificationv1.ReleaseResponse) error { return nil }))
+		routes := 0
+		for _, e := range rec.emits {
+			if e.name == events.NotificationOutRouteEvent {
+				routes++
+			}
+		}
+		require.Equal(t, 1, routes)
+	})
+}

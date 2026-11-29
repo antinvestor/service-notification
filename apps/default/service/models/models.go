@@ -156,10 +156,13 @@ type Notification struct {
 	Priority int32
 
 	// Routing markers, written only by the server (never from client input).
-	// RoutingClaimedAt is when routing was last claimed (save, Release or sweeper);
-	// RoutedAt is when a routing step handed the notification to delivery, or a final
-	// status ended it; RoutingAttempts counts claims.
+	// RoutingClaimedAt is when routing was last claimed (save, Release or sweeper), nil
+	// once a claim is given back; RoutingClaimed records that routing was ever claimed
+	// (rows from before the markers never were); RoutedAt is when a routing step handed
+	// the notification to delivery, or a final status ended it; RoutingAttempts counts
+	// routing steps emitted.
 	RoutingClaimedAt *time.Time
+	RoutingClaimed   bool `gorm:"not null;default:false"`
 	RoutedAt         *time.Time
 	RoutingAttempts  int `gorm:"not null;default:0"`
 }

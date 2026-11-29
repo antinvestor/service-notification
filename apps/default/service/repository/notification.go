@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/antinvestor/service-notification/apps/default/service/models"
@@ -45,9 +46,10 @@ type NotificationRepository interface {
 	// claimed or was claimed longer than staleAfter ago, released within maxAge, in every
 	// partition.
 	ListRoutingStuck(ctx context.Context, staleAfter, maxAge time.Duration, limit int) ([]*models.Notification, error)
-	// ListRoutingExpired returns notifications this version tried to route (attempts > 0)
-	// that are still unrouted after maxAge, in every partition.
-	ListRoutingExpired(ctx context.Context, maxAge time.Duration, limit int) ([]*models.Notification, error)
+	// ListRoutingExpired returns notifications this version claimed for routing that are
+	// still unrouted after maxAge and whose current claim (if any) is older than
+	// staleAfter, in every partition.
+	ListRoutingExpired(ctx context.Context, staleAfter, maxAge time.Duration, limit int) ([]*models.Notification, error)
 }
 
 type notificationRepository struct {
@@ -99,7 +101,7 @@ func (repo *notificationRepository) conditionalUpdate(ctx context.Context, colum
 	result := repo.Pool().DB(ctx, false).Model(&models.Notification{}).
 		Where(where, args...).UpdateColumns(columns)
 	if result.Error != nil {
-		return false, result.Error
+		return false, fmt.Errorf("update notification (%s): %w", where, result.Error)
 	}
 	return result.RowsAffected > 0, nil
 }
@@ -118,6 +120,7 @@ func (repo *notificationRepository) ClaimRouting(ctx context.Context, id string,
 func claimColumns(at time.Time) map[string]any {
 	return map[string]any{
 		"routing_claimed_at": at,
+		"routing_claimed":    true,
 		"routing_attempts":   gorm.Expr("routing_attempts + 1"),
 	}
 }
@@ -166,7 +169,10 @@ func (repo *notificationRepository) ListRoutingStuck(ctx context.Context, staleA
 	var stuck []*models.Notification
 	err := RoutingStuckQuery(repo.Pool().DB(SystemScope(ctx, "routing sweep"), true), time.Now(), staleAfter, maxAge, limit).
 		Find(&stuck).Error
-	return stuck, err
+	if err != nil {
+		return nil, fmt.Errorf("list notifications with lapsed routing: %w", err)
+	}
+	return stuck, nil
 }
 
 // SystemPrincipalService is the service name of this service's system principal. It is
@@ -186,15 +192,22 @@ func SystemScope(ctx context.Context, reason string) context.Context {
 	})
 }
 
-func (repo *notificationRepository) ListRoutingExpired(ctx context.Context, maxAge time.Duration,
+func (repo *notificationRepository) ListRoutingExpired(ctx context.Context, staleAfter, maxAge time.Duration,
 	limit int) ([]*models.Notification, error) {
 	var expired []*models.Notification
+	now := time.Now()
+	// routing_claimed, not routing_attempts: a failed emit gives its attempt back, so a
+	// row that only ever failed to emit (a long queue outage) still has 0 attempts.
 	err := repo.Pool().DB(SystemScope(ctx, "routing sweep"), true).Model(&models.Notification{}).
-		Where("released_at IS NOT NULL AND routed_at IS NULL AND released_at <= ? AND routing_attempts > 0",
-			time.Now().Add(-maxAge)).
+		Where("released_at IS NOT NULL AND routed_at IS NULL AND released_at <= ? AND routing_claimed",
+			now.Add(-maxAge)).
+		Where("(routing_claimed_at IS NULL OR routing_claimed_at < ?)", now.Add(-staleAfter)).
 		Where(deliveryNotStartedClause, deliveryStartedStatuses, StepRoutedForQueue).
 		Order("released_at ASC").Limit(limit).Find(&expired).Error
-	return expired, err
+	if err != nil {
+		return nil, fmt.Errorf("list notifications past the routing window: %w", err)
+	}
+	return expired, nil
 }
 
 // deliveryNotStartedClause excludes notifications routed by a pod without the markers

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/pitabwire/frame/v3/datastore"
@@ -51,7 +52,7 @@ func (tr *templateRepository) IDsByName(ctx context.Context, names ...string) ([
 	err := tr.Pool().DB(SystemScope(ctx, "recognise templates by name"), true).
 		Model(&models.Template{}).Where("name IN ?", names).Pluck("id", &ids).Error
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("template ids by name: %w", err)
 	}
 	return ids, nil
 }

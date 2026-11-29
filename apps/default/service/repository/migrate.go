@@ -18,16 +18,19 @@ func Migrate(ctx context.Context, dbManager datastore.Manager, migrationPath str
 	}
 
 	if err := addRoutingMarkerColumns(ctx, dbPool); err != nil {
-		return err
+		return fmt.Errorf("migrate: %w", err)
 	}
 
 	if err := dbManager.Migrate(ctx, dbPool, migrationPath,
 		&models.Route{}, &models.Language{}, &models.Template{},
 		&models.TemplateData{}, &models.Notification{}, &models.NotificationStatus{}); err != nil {
-		return err
+		return fmt.Errorf("migrate: %w", err)
 	}
 
-	return finishRoutingMarkers(ctx, dbPool)
+	if err := finishRoutingMarkers(ctx, dbPool); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	return nil
 }
 
 // addRoutingMarkerColumns adds the routing marker columns of an existing notifications
@@ -36,7 +39,8 @@ func Migrate(ctx context.Context, dbManager datastore.Manager, migrationPath str
 // table the setup Job fails fast and retries. A fresh database has no table yet;
 // AutoMigrate creates it with the columns.
 func addRoutingMarkerColumns(ctx context.Context, dbPool pool.Pool) error {
-	db := dbPool.DB(ctx, false)
+	// A system principal, as secure tenancy modes refuse a connection without claims.
+	db := dbPool.DB(SystemScope(ctx, "routing marker columns"), false)
 	if db == nil {
 		return errors.New("datastore has no writable connection")
 	}
@@ -53,6 +57,7 @@ func addRoutingMarkerColumns(ctx context.Context, dbPool pool.Pool) error {
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_claimed_at timestamptz",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routed_at timestamptz",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_attempts bigint NOT NULL DEFAULT 0",
+			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_claimed boolean NOT NULL DEFAULT false",
 		} {
 			if err := tx.Exec(stmt).Error; err != nil {
 				return fmt.Errorf("adding routing marker columns: %w", err)
@@ -95,18 +100,16 @@ func finishRoutingMarkers(ctx context.Context, dbPool pool.Pool) error {
 		return err
 	}
 
-	sqlDB, err := db.DB()
-	if err != nil {
-		return err
-	}
-	// CONCURRENTLY cannot run inside a transaction, so these go straight to the driver.
+	// CONCURRENTLY cannot run inside a transaction. Under the system principal's
+	// match-all scope frame sends argument-less statements as they are, outside any
+	// binding transaction.
 	if exists {
-		if _, err = sqlDB.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS "+routingPendingIndex); err != nil {
+		if err = db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + routingPendingIndex).Error; err != nil {
 			return fmt.Errorf("dropping invalid %s: %w", routingPendingIndex, err)
 		}
 	}
-	_, err = sqlDB.ExecContext(ctx, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+routingPendingIndex+
-		" ON notifications (released_at) WHERE released_at IS NOT NULL AND routed_at IS NULL AND deleted_at IS NULL")
+	err = db.Exec("CREATE INDEX CONCURRENTLY IF NOT EXISTS " + routingPendingIndex +
+		" ON notifications (released_at) WHERE released_at IS NOT NULL AND routed_at IS NULL AND deleted_at IS NULL").Error
 	if err != nil {
 		return fmt.Errorf("creating %s: %w", routingPendingIndex, err)
 	}
@@ -117,8 +120,11 @@ func indexState(db *gorm.DB, name string) (valid, exists bool, err error) {
 	var states []bool
 	err = db.Raw(`SELECT i.indisvalid FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.relname = ?`,
 		name).Scan(&states).Error
-	if err != nil || len(states) == 0 {
-		return false, false, err
+	if err != nil {
+		return false, false, fmt.Errorf("index state of %s: %w", name, err)
+	}
+	if len(states) == 0 {
+		return false, false, nil
 	}
 	return states[0], true, nil
 }
@@ -129,7 +135,7 @@ func backfillRoutedAt(db *gorm.DB) error {
 		var ids []string
 		if err := db.Raw(`SELECT id FROM notifications WHERE id > ? ORDER BY id LIMIT ?`,
 			last, routingBackfillBatch).Scan(&ids).Error; err != nil {
-			return err
+			return fmt.Errorf("backfilling routed_at: listing ids after %q: %w", last, err)
 		}
 		if len(ids) == 0 {
 			return nil
