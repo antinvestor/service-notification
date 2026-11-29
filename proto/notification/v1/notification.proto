@@ -171,6 +171,42 @@ message Notification {
   google.protobuf.Struct extras = 15; // Additional notification metadata
 
   PRIORITY priority = 16; // Delivery priority
+
+  // Files delivered with the notification. Channels that cannot carry files ignore them.
+  // The service also enforces a total size limit across all attachments.
+  repeated Attachment attachments = 17 [(buf.validate.field).repeated.max_items = 5];
+}
+
+// Attachment is a file delivered with a notification. Email sends each one as a MIME
+// part; a calendar with an iTIP method (content_type "text/calendar; method=REQUEST")
+// is also sent as the message's calendar alternative, so mail clients show an invite.
+// Allowed content types: text/calendar, application/ics, application/pdf, text/plain,
+// text/csv, image/png, image/jpeg, image/gif.
+message Attachment {
+  // File name shown to the recipient; a bare name, not a path.
+  string filename = 1 [
+    (buf.validate.field).string.min_len = 1,
+    (buf.validate.field).string.max_len = 255,
+    (buf.validate.field).string.pattern = "^[^/\\\\\\x00-\\x1f\\x7f]+$"
+  ];
+  // MIME content type, with parameters (e.g. "text/calendar; method=REQUEST").
+  string content_type = 2 [
+    (buf.validate.field).string.min_len = 1,
+    (buf.validate.field).string.max_len = 255
+  ];
+  // File content, at most 512 KiB.
+  bytes data = 3 [
+    (buf.validate.field).bytes.min_len = 1,
+    (buf.validate.field).bytes.max_len = 524288
+  ];
+  // Embed the file in the message body (referenced from HTML as cid:<content_id>)
+  // instead of offering it as a download.
+  bool inline = 4;
+  // Content-ID of an inline attachment, without angle brackets. Required when inline.
+  string content_id = 5 [
+    (buf.validate.field).ignore = IGNORE_IF_ZERO_VALUE,
+    (buf.validate.field).string.pattern = "^[A-Za-z0-9._@+-]{1,128}$"
+  ];
 }
 
 // -----------------------------------------------------

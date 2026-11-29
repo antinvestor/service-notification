@@ -330,6 +330,7 @@ class Notification extends $pb.GeneratedMessage {
     $1.StatusResponse? status,
     $0.Struct? extras,
     PRIORITY? priority,
+    $core.Iterable<Attachment>? attachments,
   }) {
     final result = Notification._();
     if (id != null) result.id = id;
@@ -347,6 +348,7 @@ class Notification extends $pb.GeneratedMessage {
     if (status != null) result.status = status;
     if (extras != null) result.extras = extras;
     if (priority != null) result.priority = priority;
+    if (attachments != null) result.attachments.addAll(attachments);
     return result;
   }
 
@@ -385,6 +387,8 @@ class Notification extends $pb.GeneratedMessage {
         subBuilder: $0.Struct.$_createMessage)
     ..aE<PRIORITY>(16, _omitFieldNames ? '' : 'priority',
         enumValues: PRIORITY.values)
+    ..pPM<Attachment>(17, _omitFieldNames ? '' : 'attachments',
+        subBuilder: Attachment.$_createMessage)
     ..hasRequiredFields = false;
 
   @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
@@ -553,6 +557,127 @@ class Notification extends $pb.GeneratedMessage {
   $core.bool hasPriority() => $_has(14);
   @$pb.TagNumber(16)
   void clearPriority() => $_clearField(16);
+
+  /// Files delivered with the notification. Channels that cannot carry files ignore them.
+  /// The service also enforces a total size limit across all attachments.
+  @$pb.TagNumber(17)
+  $pb.PbList<Attachment> get attachments => $_getList(15);
+}
+
+/// Attachment is a file delivered with a notification. Email sends each one as a MIME
+/// part; a calendar with an iTIP method (content_type "text/calendar; method=REQUEST")
+/// is also sent as the message's calendar alternative, so mail clients show an invite.
+/// Allowed content types: text/calendar, application/ics, application/pdf, text/plain,
+/// text/csv, image/png, image/jpeg, image/gif.
+class Attachment extends $pb.GeneratedMessage {
+  factory Attachment({
+    $core.String? filename,
+    $core.String? contentType,
+    $core.List<$core.int>? data,
+    $core.bool? inline,
+    $core.String? contentId,
+  }) {
+    final result = Attachment._();
+    if (filename != null) result.filename = filename;
+    if (contentType != null) result.contentType = contentType;
+    if (data != null) result.data = data;
+    if (inline != null) result.inline = inline;
+    if (contentId != null) result.contentId = contentId;
+    return result;
+  }
+
+  Attachment._();
+
+  factory Attachment.fromBuffer($core.List<$core.int> data,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      Attachment()..mergeFromBuffer(data, registry);
+  factory Attachment.fromJson($core.String json,
+          [$pb.ExtensionRegistry registry = $pb.ExtensionRegistry.EMPTY]) =>
+      Attachment()..mergeFromJson(json, registry);
+
+  static final $pb.BuilderInfo _i = $pb.BuilderInfo(
+      _omitMessageNames ? '' : 'Attachment',
+      package:
+          const $pb.PackageName(_omitMessageNames ? '' : 'notification.v1'),
+      createEmptyInstance: Attachment.$_createMessage)
+    ..aOS(1, _omitFieldNames ? '' : 'filename')
+    ..aOS(2, _omitFieldNames ? '' : 'contentType')
+    ..a<$core.List<$core.int>>(
+        3, _omitFieldNames ? '' : 'data', $pb.PbFieldType.OY)
+    ..aOB(4, _omitFieldNames ? '' : 'inline')
+    ..aOS(5, _omitFieldNames ? '' : 'contentId')
+    ..hasRequiredFields = false;
+
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  Attachment clone() => deepCopy();
+  @$core.Deprecated('See https://github.com/google/protobuf.dart/issues/998.')
+  Attachment copyWith(void Function(Attachment) updates) =>
+      super.copyWith((message) => updates(message as Attachment)) as Attachment;
+
+  @$core.override
+  $pb.BuilderInfo get info_ => _i;
+
+  @$core.pragma('dart2js:noInline')
+  @$core.Deprecated('Use Attachment() / Attachment.new instead')
+  static Attachment create() => Attachment._();
+  static $pb.GeneratedMessage $_createMessage() => Attachment._();
+  @$core.override
+  Attachment createEmptyInstance() => Attachment._();
+  @$core.pragma('dart2js:noInline')
+  static Attachment getDefault() => _defaultInstance ??=
+      $pb.GeneratedMessage.$_defaultFor<Attachment>(Attachment.$_createMessage);
+  static Attachment? _defaultInstance;
+
+  /// File name shown to the recipient; a bare name, not a path.
+  @$pb.TagNumber(1)
+  $core.String get filename => $_getSZ(0);
+  @$pb.TagNumber(1)
+  set filename($core.String value) => $_setString(0, value);
+  @$pb.TagNumber(1)
+  $core.bool hasFilename() => $_has(0);
+  @$pb.TagNumber(1)
+  void clearFilename() => $_clearField(1);
+
+  /// MIME content type, with parameters (e.g. "text/calendar; method=REQUEST").
+  @$pb.TagNumber(2)
+  $core.String get contentType => $_getSZ(1);
+  @$pb.TagNumber(2)
+  set contentType($core.String value) => $_setString(1, value);
+  @$pb.TagNumber(2)
+  $core.bool hasContentType() => $_has(1);
+  @$pb.TagNumber(2)
+  void clearContentType() => $_clearField(2);
+
+  /// File content, at most 512 KiB.
+  @$pb.TagNumber(3)
+  $core.List<$core.int> get data => $_getN(2);
+  @$pb.TagNumber(3)
+  set data($core.List<$core.int> value) => $_setBytes(2, value);
+  @$pb.TagNumber(3)
+  $core.bool hasData() => $_has(2);
+  @$pb.TagNumber(3)
+  void clearData() => $_clearField(3);
+
+  /// Embed the file in the message body (referenced from HTML as cid:<content_id>)
+  /// instead of offering it as a download.
+  @$pb.TagNumber(4)
+  $core.bool get inline => $_getBF(3);
+  @$pb.TagNumber(4)
+  set inline($core.bool value) => $_setBool(3, value);
+  @$pb.TagNumber(4)
+  $core.bool hasInline() => $_has(3);
+  @$pb.TagNumber(4)
+  void clearInline() => $_clearField(4);
+
+  /// Content-ID of an inline attachment, without angle brackets. Required when inline.
+  @$pb.TagNumber(5)
+  $core.String get contentId => $_getSZ(4);
+  @$pb.TagNumber(5)
+  set contentId($core.String value) => $_setString(4, value);
+  @$pb.TagNumber(5)
+  $core.bool hasContentId() => $_has(4);
+  @$pb.TagNumber(5)
+  void clearContentId() => $_clearField(5);
 }
 
 /// SearchResponse returns notifications matching search criteria.

@@ -557,6 +557,48 @@ components:
          variants. Absence of any variant indicates an error.
 
          The JSON representation for `Value` is JSON value.
+    notification.v1.Attachment:
+      type: object
+      properties:
+        filename:
+          type: string
+          title: filename
+          maxLength: 255
+          minLength: 1
+          pattern: ^[^/\\\x00-\x1f\x7f]+$
+          description: File name shown to the recipient; a bare name, not a path.
+        contentType:
+          type: string
+          title: content_type
+          maxLength: 255
+          minLength: 1
+          description: MIME content type, with parameters (e.g. "text/calendar; method=REQUEST").
+        data:
+          type: string
+          title: data
+          maxLength: 524288
+          minLength: 1
+          format: byte
+          description: File content, at most 512 KiB.
+        inline:
+          type: boolean
+          title: inline
+          description: |-
+            Embed the file in the message body (referenced from HTML as cid:<content_id>)
+             instead of offering it as a download.
+        contentId:
+          type: string
+          title: content_id
+          pattern: ^[A-Za-z0-9._@+-]{1,128}$
+          description: Content-ID of an inline attachment, without angle brackets. Required when inline.
+      title: Attachment
+      additionalProperties: false
+      description: |-
+        Attachment is a file delivered with a notification. Email sends each one as a MIME
+         part; a calendar with an iTIP method (content_type "text/calendar; method=REQUEST")
+         is also sent as the message's calendar alternative, so mail clients show an invite.
+         Allowed content types: text/calendar, application/ics, application/pdf, text/plain,
+         text/csv, image/png, image/jpeg, image/gif.
     notification.v1.Language:
       type: object
       properties:
@@ -654,6 +696,15 @@ components:
           title: priority
           description: Delivery priority
           $ref: '#/components/schemas/notification.v1.PRIORITY'
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/notification.v1.Attachment'
+          title: attachments
+          maxItems: 5
+          description: |-
+            Files delivered with the notification. Channels that cannot carry files ignore them.
+             The service also enforces a total size limit across all attachments.
       title: Notification
       additionalProperties: false
       description: |-
