@@ -57,6 +57,8 @@ linters:
       tab-width: 1
     misspell:
       locale: UK
+      ignore-rules:
+        - organizer # iCalendar ORGANIZER property (RFC 5545)
     nakedret:
       max-func-lines: 60
     prealloc:

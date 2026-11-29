@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"buf.build/gen/go/antinvestor/profile/connectrpc/go/v2/profile/v1/profilev1connect"
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
@@ -232,42 +231,35 @@ func (ms *Client) Send(ctx context.Context, credentials map[string]string, notif
 		return fmt.Errorf("email body is empty: provide either text or html content")
 	}
 
+	attachments, err := attachmentsFor(notification, recipient)
+	if err != nil {
+		return err
+	}
+
+	msg, err := buildMessage(outboundEmail{
+		messageID:   notification.GetId(),
+		from:        sender.GetDetail(),
+		to:          recipient.GetDetail(),
+		subject:     notificationSubject,
+		text:        textBody,
+		html:        htmlBody,
+		attachments: attachments,
+	})
+	if err != nil {
+		return err
+	}
+
 	conn, err := ms.getConnectedClient(ctx, credentials)
 	if err != nil {
 		return err
 	}
 
-	err = ms.sendEmailWithRetry(ctx, credentials, conn, notification.GetId(), sender, recipient, notificationSubject, textBody, htmlBody)
-	if err != nil {
-		return err
-	}
-	return nil
+	return ms.sendEmailWithRetry(ctx, credentials, conn, msg)
 }
 
-func (ms *Client) sendEmailWithRetry(ctx context.Context, credentials map[string]string, conn *connectedClient, messageID string, sender, recipient *commonv1.ContactLink, subject, textBody, htmlBody string) error {
+func (ms *Client) sendEmailWithRetry(ctx context.Context, credentials map[string]string, conn *connectedClient, msg *mail.Msg) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-
-	msg := mail.NewMsg()
-
-	if sender != nil && sender.GetDetail() != "" {
-		if err := msg.From(sender.GetDetail()); err != nil {
-			return err
-		}
-	}
-	if err := msg.To(recipient.GetDetail()); err != nil {
-		return err
-	}
-
-	msg.SetGenHeader("X-PM-Metadata-notification-id", messageID)
-	msg.Subject(subject)
-
-	if textBody != "" {
-		msg.SetBodyString(mail.TypeTextPlain, textBody)
-	}
-	if htmlBody != "" {
-		msg.AddAlternativeString(mail.TypeTextHTML, htmlBody)
-	}
 
 	err := conn.client.Send(msg)
 	if err != nil {
