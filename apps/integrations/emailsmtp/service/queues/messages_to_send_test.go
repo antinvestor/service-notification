@@ -95,17 +95,33 @@ func TestHandleSendsQueuedInvite(t *testing.T) {
 	require.Contains(t, raw, `Content-Disposition: attachment; filename="invite.ics"`)
 }
 
-func TestHandleFailsOversizedInvitePermanently(t *testing.T) {
+// A calendar too large to attach is dropped: the email still goes out, as it did before
+// attachments were supported.
+func TestHandleSendsEmailWithoutOversizedInvite(t *testing.T) {
 	srv, rec, handler := newHandler(t)
 
 	huge := interviewICS + strings.Repeat("X", 600*1024)
 	err := handler.Handle(t.Context(), map[string]string{constants.PartitionIDHeaderName: "p1"}, queuedNotification(t, huge))
 	require.NoError(t, err)
 
+	require.Equal(t, commonv1.STATUS_SUCCESSFUL, rec.last(t).GetStatus())
+	_, messages := srv.Snapshot()
+	require.Len(t, messages, 1)
+	require.NotContains(t, messages[0], "invite.ics")
+	require.NotContains(t, messages[0], "text/calendar")
+}
+
+// A message the SMTP server refuses for good fails the notification instead of being
+// retried forever.
+func TestHandleFailsPermanentRejection(t *testing.T) {
+	srv, rec, handler := newHandler(t)
+	srv.ReplyToData("552 5.3.4 message size exceeds fixed limit", "552 5.3.4 message size exceeds fixed limit")
+
+	err := handler.Handle(t.Context(), map[string]string{constants.PartitionIDHeaderName: "p1"}, queuedNotification(t, interviewICS))
+	require.NoError(t, err)
+
 	st := rec.last(t)
 	require.Equal(t, commonv1.STATUS_FAILED, st.GetStatus())
 	require.Equal(t, commonv1.STATE_INACTIVE, st.GetState())
-	require.Contains(t, st.GetExtras().AsMap()["error"], "invalid attachment")
-	_, messages := srv.Snapshot()
-	require.Empty(t, messages)
+	require.Contains(t, st.GetExtras().AsMap()["error"], "552")
 }

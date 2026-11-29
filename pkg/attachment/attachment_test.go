@@ -141,6 +141,12 @@ func TestFromPayload(t *testing.T) {
 				Data: []byte(strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:CANCEL", 1))}},
 		},
 		{
+			name:    "ics with a non-iTIP method is a plain calendar",
+			payload: map[string]any{"ics": strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:X-PROPOSE", 1)},
+			want: []Attachment{{Filename: CompatICSFilename, ContentType: "text/calendar",
+				Data: []byte(strings.Replace(sampleICS, "METHOD:REQUEST", "METHOD:X-PROPOSE", 1))}},
+		},
+		{
 			name:    "ics without method is a plain calendar",
 			payload: map[string]any{"ics": strings.Replace(sampleICS, "METHOD:REQUEST\r\n", "", 1)},
 			want: []Attachment{{Filename: CompatICSFilename, ContentType: "text/calendar",
@@ -191,6 +197,14 @@ func TestWithAttendee(t *testing.T) {
 		}
 		unfolded := unfoldCRLF(out)
 		require.Contains(t, unfolded, "RSVP=TRUE:mailto:a.very.long.mailbox.name.for.folding@subdomain.example.com\r\nEND:VEVENT")
+	})
+	t.Run("a folded line that reads END:VEVENT is not the end of the event", func(t *testing.T) {
+		ics := strings.Replace(sampleICS, "SUMMARY:Interview: Go Engineer\r\n",
+			"SUMMARY:Interview: Go Engineer\r\nDESCRIPTION:Bring notes\r\n END:VEVENT\r\n", 1)
+		out, ok := WithAttendee([]byte(ics), "jane@example.com", "")
+		require.True(t, ok)
+		require.Contains(t, unfoldCRLF(out), "DESCRIPTION:Bring notesEND:VEVENT\r\nORGANIZER:")
+		require.Contains(t, unfoldCRLF(out), "mailto:jane@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR")
 	})
 	t.Run("LF-only calendars keep their line endings", func(t *testing.T) {
 		lf := strings.ReplaceAll(sampleICS, "\r\n", "\n")

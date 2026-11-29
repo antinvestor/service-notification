@@ -30,6 +30,18 @@ type Server struct {
 	authed   []string // decoded PLAIN payloads
 	messages []string
 	tlsUsed  bool
+	// replies, when set, answer the end of DATA in turn instead of accepting the
+	// message; "drop" closes the connection without answering.
+	replies []string
+}
+
+// ReplyToData makes the server answer the next messages with these replies, in order,
+// instead of accepting them ("drop" closes the connection without answering). A
+// message is stored only when it is accepted.
+func (s *Server) ReplyToData(replies ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.replies = append(s.replies, replies...)
 }
 
 func newCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
@@ -104,9 +116,18 @@ func (s *Server) serve(raw net.Conn) {
 			if line == "." {
 				inData = false
 				s.mu.Lock()
-				s.messages = append(s.messages, strings.Join(body, "\n"))
+				reply := "250 OK queued"
+				if len(s.replies) > 0 {
+					reply, s.replies = s.replies[0], s.replies[1:]
+				} else {
+					s.messages = append(s.messages, strings.Join(body, "\n"))
+				}
 				s.mu.Unlock()
-				w("250 OK queued")
+				body = nil
+				if reply == "drop" {
+					return
+				}
+				w(reply)
 				continue
 			}
 			body = append(body, line)

@@ -211,8 +211,7 @@ func TestAttachmentsForNotification(t *testing.T) {
 
 	t.Run("ics payload becomes an invite with the recipient as attendee", func(t *testing.T) {
 		n := notificationWithPayload(t, map[string]any{"ics": atsICS, "job_title": "Go Engineer"})
-		got, err := attachmentsFor(n, recipient)
-		require.NoError(t, err)
+		got := attachmentsFor(t.Context(), n, recipient)
 		require.Len(t, got, 1)
 		require.Equal(t, "invite.ics", got[0].Filename)
 		require.Equal(t, "text/calendar; method=REQUEST", got[0].ContentType)
@@ -220,18 +219,84 @@ func TestAttachmentsForNotification(t *testing.T) {
 			`ATTENDEE;CN="Jane Doe";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com`)
 	})
 	t.Run("no ics, no attachments", func(t *testing.T) {
-		got, err := attachmentsFor(notificationWithPayload(t, map[string]any{"job_title": "x"}), recipient)
-		require.NoError(t, err)
+		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"job_title": "x"}), recipient)
 		require.Empty(t, got)
 	})
-	t.Run("oversized ics is a permanent failure", func(t *testing.T) {
+	t.Run("an unusable ics is dropped, the email still goes out", func(t *testing.T) {
 		huge := atsICS + strings.Repeat("X", attachment.DefaultLimits.MaxBytes)
-		_, err := attachmentsFor(notificationWithPayload(t, map[string]any{"ics": huge}), recipient)
-		require.Error(t, err)
-		var appErr *apperrors.Error
-		require.ErrorAs(t, err, &appErr)
-		require.False(t, appErr.IsRetriable())
+		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"ics": huge}), recipient)
+		require.Empty(t, got)
 	})
+	t.Run("an unknown method is not sent as an invite", func(t *testing.T) {
+		ics := strings.Replace(atsICS, "METHOD:REQUEST", "METHOD:X-PROPOSE", 1)
+		got := attachmentsFor(t.Context(), notificationWithPayload(t, map[string]any{"ics": ics}), recipient)
+		require.Len(t, got, 1)
+		require.Equal(t, "text/calendar", got[0].ContentType)
+		require.Equal(t, ics, string(got[0].Data))
+	})
+}
+
+func newSMTPClient(t *testing.T) (*smtptest.Server, *Client) {
+	t.Helper()
+	srv, pool, port := smtptest.Start(t, true)
+	cl, err := NewClient(nil, &config.EmailSMTPConfig{
+		SMTPServerHOST: "localhost", SMTPServerPORT: port, SMTPServerTLSMode: "implicit",
+		SMTPServerAccessKey: "api_token", SMTPServerSecretKey: "s3cret",
+	}, nil, nil, WithRootCAs(pool))
+	require.NoError(t, err)
+	return srv, cl
+}
+
+// A send that fails is retried on a new connection with a freshly built message, so the
+// attachments are complete the second time.
+func TestSendRetryCarriesCompleteAttachments(t *testing.T) {
+	srv, cl := newSMTPClient(t)
+	srv.ReplyToData("drop")
+
+	n := notificationWithPayload(t, map[string]any{"ics": atsICS})
+	require.NoError(t, cl.Send(t.Context(), map[string]string{constants.PartitionIDHeaderName: "p1"}, n))
+
+	_, messages := srv.Snapshot()
+	require.Len(t, messages, 1)
+	_, parts := parseMessage(t, strings.ReplaceAll(messages[0], "\n", "\r\n"))
+	att := findPart(parts, "application/ics", "attachment")
+	require.NotNil(t, att)
+	require.Contains(t, att.body, "END:VCALENDAR")
+	require.Equal(t, atsICS, strings.Replace(strings.ReplaceAll(att.body, "\r\n ", ""),
+		"ATTENDEE;CN=\"Jane Doe\";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:jane@example.com\r\n", "", 1))
+}
+
+func TestSendClassifiesSMTPRejections(t *testing.T) {
+	tests := []struct {
+		reply     string
+		permanent bool
+	}{
+		{"552 5.3.4 message size exceeds fixed limit", true},
+		{"550 5.1.1 mailbox unavailable", true},
+		{"553 5.1.3 mailbox name not allowed", true},
+		{"554 5.7.1 rejected", true},
+		{"451 4.3.0 try again later", false},
+		{"535 5.7.8 authentication credentials invalid", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.reply, func(t *testing.T) {
+			srv, cl := newSMTPClient(t)
+			srv.ReplyToData(tc.reply, tc.reply)
+
+			err := cl.Send(t.Context(), map[string]string{constants.PartitionIDHeaderName: "p1"},
+				notificationWithPayload(t, map[string]any{"ics": atsICS}))
+			require.Error(t, err)
+			var appErr *apperrors.Error
+			if tc.permanent {
+				require.ErrorAs(t, err, &appErr)
+				require.False(t, appErr.IsRetriable())
+				return
+			}
+			if errors.As(err, &appErr) {
+				require.True(t, appErr.IsRetriable())
+			}
+		})
+	}
 }
 
 // TestSendDeliversInviteOverSMTP sends through a real SMTP conversation and checks the

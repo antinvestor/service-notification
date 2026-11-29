@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
 	"buf.build/gen/go/antinvestor/settingz/connectrpc/go/v2/settings/v1/settingsv1connect"
 	"github.com/antinvestor/service-notification/apps/integrations/emailsmtp/config"
+	"github.com/antinvestor/service-notification/pkg/apperrors"
 	"github.com/antinvestor/service-notification/pkg/constants"
 	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/util"
@@ -231,12 +233,9 @@ func (ms *Client) Send(ctx context.Context, credentials map[string]string, notif
 		return fmt.Errorf("email body is empty: provide either text or html content")
 	}
 
-	attachments, err := attachmentsFor(notification, recipient)
-	if err != nil {
-		return err
-	}
+	attachments := attachmentsFor(ctx, notification, recipient)
 
-	msg, err := buildMessage(outboundEmail{
+	email := outboundEmail{
 		messageID:   notification.GetId(),
 		from:        sender.GetDetail(),
 		to:          recipient.GetDetail(),
@@ -244,8 +243,9 @@ func (ms *Client) Send(ctx context.Context, credentials map[string]string, notif
 		text:        textBody,
 		html:        htmlBody,
 		attachments: attachments,
-	})
-	if err != nil {
+	}
+	// Validate the message before taking a connection.
+	if _, err = buildMessage(email); err != nil {
 		return err
 	}
 
@@ -254,14 +254,41 @@ func (ms *Client) Send(ctx context.Context, credentials map[string]string, notif
 		return err
 	}
 
-	return ms.sendEmailWithRetry(ctx, credentials, conn, msg)
+	return classifySendError(ms.sendEmailWithRetry(ctx, credentials, conn, email))
 }
 
-func (ms *Client) sendEmailWithRetry(ctx context.Context, credentials map[string]string, conn *connectedClient, msg *mail.Msg) error {
+// permanentSMTPCodes are replies that reject the message or its recipient: sending the
+// same message again cannot succeed.
+var permanentSMTPCodes = map[int]bool{
+	550: true, // mailbox unavailable
+	552: true, // message size exceeded
+	553: true, // mailbox name not allowed
+	554: true, // transaction failed / rejected
+}
+
+// classifySendError marks SMTP rejections of the message as permanent failures; anything
+// else (connection, temporary and authentication errors) stays retriable.
+func classifySendError(err error) error {
+	var sendErr *mail.SendError
+	if errors.As(err, &sendErr) && permanentSMTPCodes[sendErr.ErrorCode()] {
+		return apperrors.ErrInvalidInput.Extend(err.Error())
+	}
+	return err
+}
+
+// sendEmailWithRetry sends the email, and on failure sends it once more on a new
+// connection. Each attempt builds its own message: a failed write can leave a message's
+// attachment readers part-way through, which would send them truncated.
+func (ms *Client) sendEmailWithRetry(ctx context.Context, credentials map[string]string, conn *connectedClient, email outboundEmail) error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
 
-	err := conn.client.Send(msg)
+	msg, err := buildMessage(email)
+	if err != nil {
+		return err
+	}
+
+	err = conn.client.Send(msg)
 	if err != nil {
 		partitionID := credentials[constants.PartitionIDHeaderName]
 		ms.connMap.Delete(partitionID)
@@ -274,7 +301,11 @@ func (ms *Client) sendEmailWithRetry(ctx context.Context, credentials map[string
 
 		newConn.mu.Lock()
 		defer newConn.mu.Unlock()
-		if retryErr := newConn.client.Send(msg); retryErr != nil {
+		retryMsg, buildErr := buildMessage(email)
+		if buildErr != nil {
+			return buildErr
+		}
+		if retryErr := newConn.client.Send(retryMsg); retryErr != nil {
 			return fmt.Errorf("send failed after retry: %w", retryErr)
 		}
 	}

@@ -201,8 +201,10 @@ func FromPayload(payload map[string]any) []Attachment {
 		return nil
 	}
 	params := map[string]string{}
-	if method := propertyValue(lines, "METHOD"); method != "" {
-		params["method"] = strings.ToUpper(method)
+	// Only an iTIP method makes the calendar an invite; anything else is sent as a plain
+	// calendar rather than rejected.
+	if method := strings.ToUpper(propertyValue(lines, "METHOD")); calendarMethods[method] {
+		params["method"] = method
 	}
 	return []Attachment{{
 		Filename:    CompatICSFilename,

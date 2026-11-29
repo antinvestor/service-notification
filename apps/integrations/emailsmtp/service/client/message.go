@@ -2,11 +2,12 @@ package client
 
 import (
 	"bytes"
+	"context"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
-	"github.com/antinvestor/service-notification/pkg/apperrors"
 	"github.com/antinvestor/service-notification/pkg/attachment"
+	"github.com/pitabwire/util"
 	"github.com/wneessen/go-mail"
 )
 
@@ -26,31 +27,40 @@ type outboundEmail struct {
 	attachments []attachment.Attachment
 }
 
-// attachmentsFor returns the validated attachments a notification carries. Clients
-// without attachment support pass a calendar as the "ics" template variable; it is sent
-// as invite.ics. A calendar invite without attendees gets the recipient as attendee.
-// Invalid attachments are a permanent failure.
-func attachmentsFor(n *notificationv1.Notification, recipient *commonv1.ContactLink) ([]attachment.Attachment, error) {
-	candidates := attachment.FromPayload(n.GetPayload().AsMap())
-
-	prepared, err := attachment.Prepare(candidates, attachment.DefaultLimits)
+// attachmentsFor returns the attachments a notification carries. Clients without
+// attachment support pass a calendar as the "ics" template variable; it is sent as
+// invite.ics on a best-effort basis: a calendar that cannot be attached is dropped and
+// the email still goes out, as it did before attachments were supported. A calendar
+// invite without attendees gets the recipient as attendee.
+func attachmentsFor(ctx context.Context, n *notificationv1.Notification, recipient *commonv1.ContactLink) []attachment.Attachment {
+	prepared, err := attachment.Prepare(attachment.FromPayload(n.GetPayload().AsMap()), attachment.DefaultLimits)
 	if err != nil {
-		return nil, apperrors.ErrDataValidation.Extend(err.Error())
+		util.Log(ctx).WithError(err).WithField("notification_id", n.GetId()).
+			Warn("ics template variable cannot be attached, sending without it")
+		return nil
 	}
+	return withAttendees(prepared, recipient)
+}
 
-	for i, a := range prepared {
+// withAttendees adds the recipient to calendar invites that name no attendee, unless
+// that would take an attachment over the limits.
+func withAttendees(prepared []attachment.Attachment, recipient *commonv1.ContactLink) []attachment.Attachment {
+	out := make([]attachment.Attachment, len(prepared))
+	copy(out, prepared)
+	for i, a := range out {
 		if a.CalendarMethod() != "REQUEST" {
 			continue
 		}
-		if data, added := attachment.WithAttendee(a.Data, recipient.GetDetail(), recipient.GetProfileName()); added {
-			prepared[i].Data = data
+		data, added := attachment.WithAttendee(a.Data, recipient.GetDetail(), recipient.GetProfileName())
+		if !added {
+			continue
+		}
+		out[i].Data = data
+		if _, err := attachment.Prepare(out, attachment.DefaultLimits); err != nil {
+			out[i].Data = a.Data
 		}
 	}
-	// The attendee line can push a calendar over a limit it was just under.
-	if _, err = attachment.Prepare(prepared, attachment.DefaultLimits); err != nil {
-		return nil, apperrors.ErrDataValidation.Extend(err.Error())
-	}
-	return prepared, nil
+	return out
 }
 
 // buildMessage composes the MIME message:

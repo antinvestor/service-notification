@@ -49,10 +49,11 @@ func WithAttendee(ics []byte, email, name string) ([]byte, bool) {
 	}
 	property += ";ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:" + email
 
-	// Physical lines: END:VEVENT is never a continuation line, so it is found as is.
+	// Physical lines: a continuation line starts with whitespace, so leading whitespace is
+	// kept and " END:VEVENT" inside a folded value does not match.
 	physical := strings.Split(text, newline)
 	for i, l := range physical {
-		if strings.EqualFold(strings.TrimSpace(l), "END:VEVENT") {
+		if strings.EqualFold(strings.TrimRight(l, " \t\r"), "END:VEVENT") {
 			out := make([]string, 0, len(physical)+1)
 			out = append(out, physical[:i]...)
 			out = append(out, fold(property, newline))
