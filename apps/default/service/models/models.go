@@ -2,12 +2,14 @@ package models
 
 import (
 	"context"
+	"crypto/sha256"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/frame/v3/data"
+	"github.com/rs/xid"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -152,6 +154,17 @@ type Notification struct {
 
 	StatusID string `gorm:"type:varchar(50)"`
 	Priority int32
+
+	// Routing markers, written only by the server (never from client input).
+	// RoutingClaimedAt is when routing was last claimed (save, Release or sweeper), nil
+	// once a claim is given back; RoutingClaimed records that routing was ever claimed
+	// (rows from before the markers never were); RoutedAt is when a routing step handed
+	// the notification to delivery, or a final status ended it; RoutingAttempts counts
+	// routing steps emitted.
+	RoutingClaimedAt *time.Time
+	RoutingClaimed   bool `gorm:"not null;default:false"`
+	RoutedAt         *time.Time
+	RoutingAttempts  int `gorm:"not null;default:0"`
 }
 
 func (model *Notification) IsReleased() bool {
@@ -268,6 +281,121 @@ type NotificationStatus struct {
 	Extra       data.JSONMap
 	State       int32
 	Status      int32
+}
+
+// InitialStatusID is the id of a notification's first status, derived from the
+// notification id so a redelivered save finds the status it already wrote. It is a valid
+// xid (frame derives created_at from ids): the notification's 4-byte timestamp, so it
+// sorts with the notification, followed by 8 bytes of a hash of the notification id.
+func InitialStatusID(notificationID string) string {
+	var raw [12]byte
+	sum := sha256.Sum256([]byte("initial-status:" + notificationID))
+	copy(raw[:], sum[:])
+	if parent, err := xid.FromString(notificationID); err == nil {
+		copy(raw[:4], parent[:4])
+	}
+	id, _ := xid.FromBytes(raw[:]) // 12 bytes always form an xid
+	return id.String()
+}
+
+// NewInitialStatus is the status a notification is created with: queued for an outbound
+// send, unknown for an inbound message.
+func NewInitialStatus(n *Notification) *NotificationStatus {
+	status := commonv1.STATUS_UNKNOWN
+	if n.OutBound {
+		status = commonv1.STATUS_QUEUED
+	}
+	st := &NotificationStatus{
+		NotificationID: n.GetID(),
+		TransientID:    n.TransientID,
+		State:          int32(commonv1.STATE_CREATED),
+		Status:         int32(status),
+		Extra:          data.JSONMap{},
+	}
+	st.ID = InitialStatusID(n.GetID())
+	st.TenantID = n.TenantID
+	st.PartitionID = n.PartitionID
+	st.AccessID = n.AccessID
+	return st
+}
+
+// statusProgress orders statuses along a notification's lifecycle.
+var statusProgress = map[commonv1.STATUS]int{
+	commonv1.STATUS_UNKNOWN:    0,
+	commonv1.STATUS_QUEUED:     1,
+	commonv1.STATUS_IN_PROCESS: 2,
+}
+
+// IsFinal reports whether the status is final (successful or failed).
+func (model *NotificationStatus) IsFinal() bool {
+	return model.isFinal()
+}
+
+func (model *NotificationStatus) isFinal() bool {
+	s := commonv1.STATUS(model.Status)
+	return s == commonv1.STATUS_SUCCESSFUL || s == commonv1.STATUS_FAILED
+}
+
+// DeliveryStarted reports whether the send was handed to its route: in process, or final.
+func (model *NotificationStatus) DeliveryStarted() bool {
+	return commonv1.STATUS(model.Status) == commonv1.STATUS_IN_PROCESS || model.isFinal()
+}
+
+// StatusExtraProviderTime is the status extra holding the provider's event time
+// (RFC 3339), when an integration reports one. It orders conflicting final statuses.
+const StatusExtraProviderTime = "provider_time"
+
+// Supersedes reports whether model may replace current as a notification's status. Status
+// events are redelivered and processed concurrently, so they arrive in any order; the
+// notification must keep the furthest status reached and settle the same way whatever
+// the arrival order:
+//
+//   - The same status (a redelivery) always applies.
+//   - A final status (successful or failed) replaces any non-final one; nothing
+//     non-final replaces a final one.
+//   - Between final statuses, SUCCESSFUL wins over FAILED: a late failure report does
+//     not undo a delivery. FAILED replaces SUCCESSFUL only when both carry a provider
+//     event time (StatusExtraProviderTime) and the failure's is later. Repeated
+//     reports of the same outcome apply.
+//   - Otherwise status, then state, must not move backwards.
+func (model *NotificationStatus) Supersedes(current *NotificationStatus) bool {
+	if current == nil || current.GetID() == model.GetID() {
+		return true
+	}
+	if model.isFinal() || current.isFinal() {
+		return model.supersedesFinal(current)
+	}
+	next, cur := statusProgress[commonv1.STATUS(model.Status)], statusProgress[commonv1.STATUS(current.Status)]
+	if next != cur {
+		return next > cur
+	}
+	return model.State >= current.State
+}
+
+func (model *NotificationStatus) supersedesFinal(current *NotificationStatus) bool {
+	switch {
+	case !model.isFinal():
+		return false
+	case !current.isFinal():
+		return true
+	case model.Status == current.Status:
+		return true
+	case commonv1.STATUS(model.Status) == commonv1.STATUS_SUCCESSFUL:
+		return true
+	default: // FAILED over SUCCESSFUL
+		failedAt, okFailed := model.providerTime()
+		succeededAt, okSucceeded := current.providerTime()
+		return okFailed && okSucceeded && failedAt.After(succeededAt)
+	}
+}
+
+func (model *NotificationStatus) providerTime() (time.Time, bool) {
+	raw := model.Extra.GetString(StatusExtraProviderTime)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(time.RFC3339Nano, raw)
+	return at, err == nil
 }
 
 func (model *NotificationStatus) ToAPI() *commonv1.StatusResponse {

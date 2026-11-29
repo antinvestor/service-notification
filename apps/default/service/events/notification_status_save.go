@@ -3,6 +3,8 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
+	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
@@ -10,6 +12,7 @@ import (
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/util"
+	"gorm.io/gorm"
 )
 
 // NotificationStatusSaveEvent is the event name for saving notification status records
@@ -71,24 +74,8 @@ func (e *NotificationStatusSave) Execute(ctx context.Context, payload any) error
 		}
 	}
 
-	n, err := e.NotificationRepo.GetByID(ctx, nStatus.NotificationID)
+	n, err := e.applyStatus(ctx, logger, nStatus)
 	if err != nil {
-		logger.WithError(err).Error("could not get notification from db")
-		return err
-	}
-
-	n.StatusID = nStatus.ID
-	n.State = nStatus.State
-	if n.TransientID == "" {
-		n.TransientID = nStatus.TransientID
-	}
-	if nStatus.ExternalID != "" {
-		n.ExternalID = nStatus.ExternalID
-	}
-
-	_, err = e.NotificationRepo.Update(ctx, n, "status_id", "state", "transient_id", "external_id")
-	if err != nil {
-		logger.WithError(err).Error("could not save notification update to db")
 		return err
 	}
 
@@ -96,15 +83,109 @@ func (e *NotificationStatusSave) Execute(ctx context.Context, payload any) error
 		recordStatusMetrics(ctx, n, nStatus)
 	}
 
-	// Runs on redelivery too: if the first attempt persisted the status but failed to emit
-	// the fallback, the retry must still schedule it. The child's deterministic id keeps
-	// this idempotent.
+	// Only a failure that became the notification's status falls back; one that arrived
+	// after a delivery (see NotificationStatus.Supersedes) changes nothing. This runs on
+	// redelivery too: if the first attempt persisted the status but failed to emit the
+	// fallback, the retry still schedules it. The child's deterministic id and the save
+	// handler's routing claim keep the fallback to one send.
+	if n.StatusID != nStatus.ID {
+		logger.Debug("event handler completed successfully")
+		return nil
+	}
 	if err = e.scheduleFallback(ctx, logger, n, nStatus); err != nil {
 		return err
 	}
 
 	logger.Debug("event handler completed successfully")
 	return nil
+}
+
+// maxStatusApplyAttempts bounds the retries when concurrent status events race to update
+// the same notification; past it the event is redelivered.
+const maxStatusApplyAttempts = 10
+
+// applyStatus moves the notification to nStatus unless the notification already holds a
+// status further along (see NotificationStatus.Supersedes). The update is conditional on
+// the notification's version, so a concurrent status event is re-evaluated, not
+// overwritten. A status that does not apply is still kept as history, and still records
+// a provider id the notification lacks, because delivery reports are matched by it.
+func (e *NotificationStatusSave) applyStatus(ctx context.Context, logger *util.LogEntry, nStatus *models.NotificationStatus) (*models.Notification, error) {
+	for range maxStatusApplyAttempts {
+		n, err := e.NotificationRepo.GetByID(ctx, nStatus.NotificationID)
+		if err != nil {
+			logger.WithError(err).Error("could not get notification from db")
+			return nil, err
+		}
+
+		current, err := e.currentStatus(ctx, n)
+		if err != nil {
+			logger.WithError(err).Error("could not get current notification status")
+			return nil, err
+		}
+
+		expected := n.StatusID
+		columns := map[string]any{}
+		applies := nStatus.Supersedes(current)
+		moves := applies && n.StatusID != nStatus.ID
+		if moves {
+			n.StatusID = nStatus.ID
+			n.State = nStatus.State
+			columns["status_id"], columns["state"] = n.StatusID, n.State
+			if nStatus.IsFinal() {
+				// A final status ends routing for good, whatever state a client reported.
+				columns["routed_at"] = gorm.Expr("COALESCE(routed_at, ?)", time.Now())
+			}
+		} else if !applies {
+			logger.WithFields(map[string]any{
+				"current_status_id": n.StatusID,
+				"status_id":         nStatus.ID,
+			}).Debug("status is behind the notification's current status, keeping it as history only")
+		}
+		if n.TransientID == "" && nStatus.TransientID != "" {
+			n.TransientID = nStatus.TransientID
+			columns["transient_id"] = n.TransientID
+		}
+		if nStatus.ExternalID != "" && nStatus.ExternalID != n.ExternalID && (applies || n.ExternalID == "") {
+			n.ExternalID = nStatus.ExternalID
+			columns["external_id"] = n.ExternalID
+		}
+		if len(columns) == 0 {
+			return n, nil
+		}
+
+		// Conditional on the status the decision was made against, and without touching
+		// version, so concurrent status events re-evaluate and other writers' updates of
+		// the row (route, release) are not invalidated.
+		var updated bool
+		if moves {
+			updated, err = e.NotificationRepo.MoveStatus(ctx, n.GetID(), expected, columns)
+		} else {
+			updated, err = e.NotificationRepo.SetColumns(ctx, n.GetID(), columns)
+		}
+		if err != nil {
+			logger.WithError(err).Error("could not save notification update to db")
+			return nil, err
+		}
+		if updated {
+			return n, nil
+		}
+		logger.Debug("notification changed concurrently, re-evaluating status")
+	}
+	return nil, fmt.Errorf("notification %s kept changing while applying status %s", nStatus.NotificationID, nStatus.ID)
+}
+
+func (e *NotificationStatusSave) currentStatus(ctx context.Context, n *models.Notification) (*models.NotificationStatus, error) {
+	if n.StatusID == "" {
+		return nil, nil
+	}
+	current, err := e.notificationStatusRepo.GetByID(ctx, n.StatusID)
+	if err != nil {
+		if data.ErrorIsNoRows(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return current, nil
 }
 
 // scheduleFallback retries a failed outbound notification once on the channel the
@@ -134,8 +215,13 @@ func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *u
 	}
 
 	nStatus.Extra[models.StatusExtraFallbackNotificationID] = child.GetID()
-	if _, err = e.notificationStatusRepo.Update(ctx, nStatus, "extra"); err != nil {
+	// Not version-checked: a redelivered status payload carries version 0.
+	recorded, err := e.notificationStatusRepo.SetExtra(ctx, nStatus.GetID(), nStatus.Extra)
+	switch {
+	case err != nil:
 		logger.WithError(err).Warn("could not record fallback notification id on parent status")
+	case !recorded:
+		logger.Warn("parent status row not found while recording its fallback notification id")
 	}
 
 	logger.Info("scheduled delivery retry on fallback channel")

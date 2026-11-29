@@ -112,15 +112,27 @@ func (e *NotificationInRoute) Execute(ctx context.Context, payload any) error {
 
 	n.RouteID = route.ID
 
-	_, err = e.notificationRepo.Update(ctx, n, "route_id", "notification_type")
+	// Record the route and mark the notification routed in one conditional update; a
+	// duplicate delivery of this step stops here instead of delivering twice.
+	marker, marked, err := e.notificationRepo.MarkRouted(ctx, n.GetID(), map[string]any{
+		"route_id": n.RouteID, "notification_type": n.NotificationType,
+	})
 	if err != nil {
 		logger.WithError(err).Error("could not save routed notification to database")
 		return err
+	}
+	if !marked {
+		logger.Debug("notification routed by another delivery of this step, skipping")
+		return nil
 	}
 
 	err = e.eventMan.Emit(ctx, NotificationInQueueEvent, n.GetID())
 	if err != nil {
 		logger.WithError(err).Error("could not queue out notification")
+		// Undo our mark so the redelivered step (or the sweeper) routes it.
+		if unmarkErr := e.notificationRepo.UnmarkRouted(ctx, n.GetID(), marker); unmarkErr != nil {
+			logger.WithError(unmarkErr).Error("NOT DELIVERED: the delivery step could not be emitted and the routed mark could not be undone; neither redelivery, the sweeper nor Release will send it, so it must be resent")
+		}
 		return err
 	}
 

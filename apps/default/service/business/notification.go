@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
@@ -15,6 +16,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/pitabwire/frame/v3/data"
 	fevents "github.com/pitabwire/frame/v3/events"
+	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/frame/v3/workerpool"
 	"github.com/pitabwire/util"
 )
@@ -53,6 +55,8 @@ func NewNotificationBusiness(_ context.Context,
 		templateDataRepo:       templateDataRepo,
 		routeRepo:              routeRepo,
 		sensitiveTemplates:     map[string]struct{}{},
+		priorityTemplates:      map[string]struct{}{},
+		routingClaimTimeout:    events.DefaultRoutingClaimTimeout,
 	}
 	for _, opt := range opts {
 		opt(nb)
@@ -63,9 +67,96 @@ func NewNotificationBusiness(_ context.Context,
 // Option configures the notification business.
 type Option func(*notificationBusiness)
 
+// WithRoutingClaimTimeout sets how long a routing claim stands before Release may route a
+// released but unrouted notification again (events.DefaultRoutingClaimTimeout by default).
+func WithRoutingClaimTimeout(timeout time.Duration) Option {
+	return func(nb *notificationBusiness) { nb.routingClaimTimeout = timeout }
+}
+
+// WithPriorityTemplates names the templates whose sends are latency critical. Their
+// processing runs on the priority lane (events.WithPriorityLane).
+func WithPriorityTemplates(names ...string) Option {
+	return func(nb *notificationBusiness) {
+		for _, name := range names {
+			if name = strings.TrimSpace(name); name != "" {
+				nb.priorityTemplates[name] = struct{}{}
+			}
+		}
+	}
+}
+
+// usesPriorityLane reports whether a send skips the bulk queue: only an internal service
+// (contact verification is sent by service-profile) sending an allow-listed template.
+// Anyone else holding notification_send stays on the shared queue, so the lane cannot be
+// used to jump a backlog.
+func (nb *notificationBusiness) usesPriorityLane(ctx context.Context, template string) bool {
+	if _, ok := nb.priorityTemplates[template]; !ok {
+		return false
+	}
+	claims := security.ClaimsFromContext(ctx)
+	return claims != nil && claims.IsInternalSystem()
+}
+
+// rerouteReleased routes a released notification that was never routed (the routing
+// emit was lost), through the same claim the save handler takes, so a routing still in
+// flight (claim within its timeout) is not doubled.
+func (nb *notificationBusiness) rerouteReleased(ctx context.Context, logger *util.LogEntry, n *models.Notification) error {
+	if routedBeforeMarkers(n) {
+		return nil
+	}
+	claimed, err := nb.notificationRepo.ClaimRouting(ctx, n.GetID(), nb.routingClaimTimeout)
+	if err != nil || !claimed {
+		return err
+	}
+	if err = nb.eventsMan.Emit(nb.routingContext(ctx, n), events.NotificationOutRouteEvent, n.GetID()); err != nil {
+		_ = nb.notificationRepo.UnclaimRouting(ctx, n.GetID())
+		logger.WithError(err).WithField("notification_id", n.GetID()).Warn("could not re-emit notification out route")
+		return err
+	}
+	logger.WithField("notification_id", n.GetID()).Info("re-routing released notification that was never dispatched")
+	return nil
+}
+
+// routedBeforeMarkers reports whether n was routed by a version without the routing
+// markers: never claimed, and it has a route or is ACTIVE/INACTIVE. The marker backfill only recognises
+// such rows by a delivery status, so one whose last status was the release
+// (ACTIVE/QUEUED) or that has none keeps routed_at empty. Release keeps the guard it
+// had before the markers and leaves it alone.
+func routedBeforeMarkers(n *models.Notification) bool {
+	if n.RoutingClaimed || n.RoutedAt != nil {
+		return false
+	}
+	state := commonv1.STATE(n.State)
+	return n.RouteID != "" || state == commonv1.STATE_ACTIVE || state == commonv1.STATE_INACTIVE
+}
+
+// routingContext puts the routing of n on the priority lane when the caller is an
+// internal service and n uses a priority template, as QueueOut does.
+func (nb *notificationBusiness) routingContext(ctx context.Context, n *models.Notification) context.Context {
+	if nb.usesPriorityLane(ctx, nb.templateName(ctx, n.TemplateID)) {
+		return events.WithPriorityLane(ctx)
+	}
+	return ctx
+}
+
+// templateName returns the name of the template with the given id, or "" when there is
+// none or it cannot be read.
+func (nb *notificationBusiness) templateName(ctx context.Context, templateID string) string {
+	if templateID == "" || len(nb.priorityTemplates) == 0 {
+		return ""
+	}
+	t, err := nb.templateRepo.GetByID(ctx, templateID)
+	if err != nil || t == nil {
+		return ""
+	}
+	return t.Name
+}
+
 type notificationBusiness struct {
+	routingClaimTimeout    time.Duration
 	staff                  staffChecker
 	sensitiveTemplates     map[string]struct{}
+	priorityTemplates      map[string]struct{}
 	eventsMan              fevents.Manager
 	workMan                workerpool.Manager
 	profileCli             profilev1connect.ProfileServiceClient
@@ -112,29 +203,18 @@ func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificat
 
 	n.TemplateID = templateID
 
-	nStatus := models.NotificationStatus{
-		NotificationID: n.GetID(),
-		State:          int32(commonv1.STATE_CREATED.Number()),
-		Status:         int32(commonv1.STATUS_QUEUED.Number()),
+	if nb.usesPriorityLane(ctx, message.GetTemplate()) {
+		ctx = events.WithPriorityLane(ctx)
 	}
 
-	nStatus.GenID(ctx)
-
-	// Queue out message for further processing
+	// The save handler writes the notification together with its initial status.
 	err = nb.eventsMan.Emit(ctx, events.NotificationSaveEvent, n)
 	if err != nil {
 		logger.WithError(err).Warn("could not emit event save")
 		return nil, err
 	}
 
-	// Queue out notification status for further processing
-	err = nb.eventsMan.Emit(ctx, events.NotificationStatusSaveEvent, nStatus)
-	if err != nil {
-		logger.WithError(err).Warn("could not save status")
-		return nil, err
-	}
-
-	return nStatus.ToAPI(), nil
+	return models.NewInitialStatus(n).ToAPI(), nil
 }
 
 func (nb *notificationBusiness) QueueIn(ctx context.Context, message *notificationv1.Notification) (*commonv1.StatusResponse, error) {
@@ -156,28 +236,14 @@ func (nb *notificationBusiness) QueueIn(ctx context.Context, message *notificati
 
 	n.LanguageID = language.GetID()
 
-	nStatus := models.NotificationStatus{
-		NotificationID: n.GetID(),
-		State:          int32(commonv1.STATE_CREATED.Number()),
-		Status:         int32(commonv1.STATUS_UNKNOWN.Number()),
-	}
-	nStatus.GenID(ctx)
-
-	// Queue in message for further processing
+	// The save handler writes the notification together with its initial status.
 	err = nb.eventsMan.Emit(ctx, events.NotificationSaveEvent, n)
 	if err != nil {
 		logger.WithError(err).Warn("could not emit notification")
 		return nil, err
 	}
 
-	// Queue out notification status for further processing
-	err = nb.eventsMan.Emit(ctx, events.NotificationStatusSaveEvent, nStatus)
-	if err != nil {
-		logger.WithError(err).Warn("could not emit notification status")
-		return nil, err
-	}
-
-	return nStatus.ToAPI(), nil
+	return models.NewInitialStatus(n).ToAPI(), nil
 }
 
 func (nb *notificationBusiness) Status(ctx context.Context, statusReq *commonv1.StatusRequest) (*commonv1.StatusResponse, error) {
@@ -228,9 +294,15 @@ func (nb *notificationBusiness) StatusUpdate(ctx context.Context, statusReq *com
 		return nil, err
 	}
 
+	// A report on a priority send keeps the lane: its status save, and any fallback send
+	// that save schedules, are part of delivering the code.
+	if nb.usesPriorityLane(ctx, nb.templateName(ctx, n.TemplateID)) {
+		ctx = events.WithPriorityLane(ctx)
+	}
+
 	nStatus := models.NotificationStatus{
 		NotificationID: n.GetID(),
-		State:          int32(statusReq.GetState()),
+		State:          int32(reportedState(statusReq.GetState(), statusReq.GetStatus())),
 		Status:         int32(statusReq.GetStatus()),
 		ExternalID:     statusReq.GetExternalId(),
 		Extra:          statusReq.GetExtras().AsMap(),
@@ -246,6 +318,20 @@ func (nb *notificationBusiness) StatusUpdate(ctx context.Context, statusReq *com
 	}
 
 	return nStatus.ToAPI(), nil
+}
+
+// reportedState is the state recorded for a status report. Reports arrive after the
+// notification was routed, so a client's state never moves it back before ACTIVE (the
+// proto default, CREATED, is what a report without a state carries), and a failure
+// is always INACTIVE.
+func reportedState(state commonv1.STATE, status commonv1.STATUS) commonv1.STATE {
+	if status == commonv1.STATUS_FAILED {
+		return commonv1.STATE_INACTIVE
+	}
+	if state < commonv1.STATE_ACTIVE {
+		return commonv1.STATE_ACTIVE
+	}
+	return state
 }
 
 // resolveNotification loads a notification by id, or by the provider-assigned external id
@@ -291,14 +377,8 @@ func (nb *notificationBusiness) Release(ctx context.Context, releaseReq *notific
 					releasedStatusIDs = append(releasedStatusIDs, n.StatusID)
 				}
 
-				// Released but never handed to routing (the emit after persisting released_at
-				// failed): re-emit instead of leaving it stuck forever.
-				if n.RouteID == "" && commonv1.STATE(n.State) != commonv1.STATE_ACTIVE && commonv1.STATE(n.State) != commonv1.STATE_INACTIVE {
-					if err = nb.eventsMan.Emit(ctx, events.NotificationOutRouteEvent, n.GetID()); err != nil {
-						logger.WithError(err).WithField("notification_id", n.GetID()).Warn("could not re-emit notification out route")
-						return err
-					}
-					logger.WithField("notification_id", n.GetID()).Info("re-routing released notification that was never dispatched")
+				if err = nb.rerouteReleased(ctx, logger, n); err != nil {
+					return err
 				}
 			} else {
 				n.ReleasedAt = &releaseDate
@@ -310,16 +390,25 @@ func (nb *notificationBusiness) Release(ctx context.Context, releaseReq *notific
 		var statusesToRelease []*commonv1.StatusResponse
 		for _, n := range notificationsToUpdate {
 
-			// The row already exists, so re-emitting notification.save would be dropped as a
-			// duplicate. Persist the release directly and hand off to routing.
-			_, err = nb.notificationRepo.Update(ctx, n, "released_at")
-			if err != nil {
-				logger.WithError(err).WithField("notification_id", n.GetID()).Warn("could not persist release")
-				return err
+			// Persist the release and claim routing in one conditional update: only the
+			// caller that releases it routes it, and a redelivered save finds it claimed.
+			released, releaseErr := nb.notificationRepo.ReleaseAndClaim(ctx, n.GetID(), releaseDate)
+			if releaseErr != nil {
+				logger.WithError(releaseErr).WithField("notification_id", n.GetID()).Warn("could not persist release")
+				return releaseErr
+			}
+			if !released {
+				// A concurrent Release won; it routes the notification.
+				continue
 			}
 
-			err = nb.eventsMan.Emit(ctx, events.NotificationOutRouteEvent, n.GetID())
+			err = nb.eventsMan.Emit(nb.routingContext(ctx, n), events.NotificationOutRouteEvent, n.GetID())
 			if err != nil {
+				// Give the claim back so a retried Release (or the sweeper) can route it now
+				// rather than after the claim timeout; it stays released.
+				if unclaimErr := nb.notificationRepo.UnclaimRouting(ctx, n.GetID()); unclaimErr != nil {
+					logger.WithError(unclaimErr).WithField("notification_id", n.GetID()).Warn("could not give back the routing claim")
+				}
 				logger.WithError(err).WithField("notification_id", n.GetID()).Warn("could not emit notification out route")
 				return err
 			}

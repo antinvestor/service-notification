@@ -27,7 +27,11 @@ type NotificationOutRoute struct {
 }
 
 // NewNotificationOutRoute creates a new NotificationOutRoute event handler
-func NewNotificationOutRoute(ctx context.Context, eventMan events.Manager, profileCli profilev1connect.ProfileServiceClient, notificationRepo repository.NotificationRepository, routeRepo repository.RouteRepository) *NotificationOutRoute {
+// stepRoutedForQueue is the status step the routing step records once it routed.
+const stepRoutedForQueue = repository.StepRoutedForQueue
+
+func NewNotificationOutRoute(ctx context.Context, eventMan events.Manager, profileCli profilev1connect.ProfileServiceClient,
+	notificationRepo repository.NotificationRepository, routeRepo repository.RouteRepository) *NotificationOutRoute {
 
 	return &NotificationOutRoute{
 		eventMan:         eventMan,
@@ -66,6 +70,12 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 	if err != nil {
 		logger.WithError(err).Error("could not get notification from db")
 		return err
+	}
+
+	// A redelivered or duplicated routing step must not route twice once routing is done.
+	if n.RoutedAt != nil {
+		logger.Debug("notification already routed, skipping duplicate")
+		return nil
 	}
 
 	var profileObj *profilev1.ProfileObject
@@ -201,20 +211,32 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 			updateColumns = append(updateColumns, "recipient_contact_id")
 		}
 	}
-	_, err = event.notificationRepo.Update(ctx, n, updateColumns...)
+	// Record the route and mark the notification routed in one conditional update: of
+	// several deliveries of this step (redelivery, a sweep after a long backlog) only the
+	// first gets here and hands it to delivery; the others stop.
+	marker, marked, err := event.notificationRepo.MarkRouted(ctx, n.GetID(), routedColumns(n, updateColumns))
 	if err != nil {
 		logger.WithError(err).Error("could not save routed notification to db")
 		return err
+	}
+	if !marked {
+		logger.Debug("notification routed by another delivery of this step, skipping")
+		return nil
 	}
 
 	err = event.eventMan.Emit(ctx, NotificationOutQueueEvent, n.GetID())
 	if err != nil {
 		logger.WithError(err).Error("could not queue out notification")
+		// Undo our mark so the redelivered step (or the sweeper, the claim still stands)
+		// routes it; otherwise the notification would be marked routed but never sent.
+		if unmarkErr := event.notificationRepo.UnmarkRouted(ctx, n.GetID(), marker); unmarkErr != nil {
+			logger.WithError(unmarkErr).Error("NOT DELIVERED: the delivery step could not be emitted and the routed mark could not be undone; neither redelivery, the sweeper nor Release will send it, so it must be resent")
+		}
 		return err
 	}
 
 	statusExtra := data.JSONMap{
-		"step":    "routed_for_queue",
+		"step":    stepRoutedForQueue,
 		"channel": channel,
 	}
 	if fallback {
@@ -241,4 +263,20 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 
 	logger.Debug("event handler completed successfully")
 	return nil
+}
+
+// routedColumns returns the routing result columns to record with the routed marker.
+func routedColumns(n *models.Notification, names []string) map[string]any {
+	columns := make(map[string]any, len(names))
+	for _, column := range names {
+		switch column {
+		case "route_id":
+			columns[column] = n.RouteID
+		case "notification_type":
+			columns[column] = n.NotificationType
+		case "recipient_contact_id":
+			columns[column] = n.RecipientContactID
+		}
+	}
+	return columns
 }

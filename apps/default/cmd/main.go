@@ -55,6 +55,9 @@ func main() {
 	ctx, svc := frame.NewServiceWithContext(
 		tmpCtx,
 		frame.WithConfig(&cfg),
+		// The sweeper, template recognition and the routing marker backfill act on every
+		// partition through this system principal (repository.SystemScope).
+		frame.WithSystemPrincipalAllowGlobal(repository.SystemPrincipalService),
 		frame.WithDatastore(),
 	)
 
@@ -83,8 +86,13 @@ func main() {
 
 	sm := svc.SecurityManager()
 	workMan := svc.WorkManager()
-	evtsMan := svc.EventsManager()
 	qMan := svc.QueueManager()
+	// Latency-critical sends (PRIORITY_TEMPLATES) get a queue and consumer of their own.
+	lanes := events2.NewLaneManager(svc.EventsManager(), qMan, cfg.EventsPriorityQueueURL)
+	if !lanes.PriorityEnabled() {
+		log.Warn("EVENTS_PRIORITY_QUEUE_URL is not set: priority sends share the events queue with bulk sends")
+	}
+	evtsMan := lanes
 
 	// Setup clients (runtime only)
 	profileCli, err := setupProfileClient(ctx, cfg)
@@ -114,23 +122,46 @@ func main() {
 	notificationBusiness := business.NewNotificationBusiness(ctx, workMan, evtsMan, profileCli, tenancyCli,
 		notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo,
 		business.WithStaffChecker(authz.NewStaffChecker(sm.GetAuthorizer(ctx))),
-		business.WithSensitiveTemplates(cfg.SensitiveTemplates...))
+		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
+		business.WithPriorityTemplates(cfg.PriorityTemplates...),
+		business.WithRoutingClaimTimeout(cfg.RoutingClaimTimeout))
 
 	// Setup Connect server
 	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness)
 
 	// Runtime only — permission manifests publish on the setup Job path above.
-	serviceOptions := []frame.Option{
+	if timingErr := events2.ValidateRoutingTiming(cfg.RoutingClaimTimeout, cfg.RoutingSweepMaxAge); timingErr != nil {
+		log.WithError(timingErr).Fatal("invalid routing configuration")
+	}
+
+	// Routes released notifications whose routing claim lapsed (a pod died between the
+	// claim and the routing emit). Every replica sweeps; the claim routes each one once.
+	sweeper := events2.NewRoutingSweeper(evtsMan, notificationRepo, cfg.RoutingClaimTimeout,
+		events2.WithSweepMaxAge(cfg.RoutingSweepMaxAge),
+		events2.WithSweepPriorityTemplates(func(ctx context.Context) (map[string]struct{}, error) {
+			ids, idErr := templateRepo.IDsByName(ctx, cfg.PriorityTemplates...)
+			set := make(map[string]struct{}, len(ids))
+			for _, id := range ids {
+				set[id] = struct{}{}
+			}
+			return set, idErr
+		}))
+
+	serviceOptions := append(lanes.Options(),
+		frame.WithBackgroundConsumer(func(ctx context.Context) error {
+			return sweeper.Run(ctx, events2.DefaultRoutingSweepInterval)
+		}),
 		frame.WithHTTPHandler(connectHandler),
 		frame.WithRegisterEvents(
-			events2.NewNotificationSave(ctx, evtsMan, notificationRepo),
+			events2.NewNotificationSave(ctx, evtsMan, notificationRepo, notificationStatusRepo,
+				events2.WithRoutingLease(cfg.RoutingClaimTimeout)),
 			events2.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 			events2.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
-			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli),
+			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
 			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
 			events2.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli,
 				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)),
-	}
+	)
 
 	svc.Init(ctx, serviceOptions...)
 

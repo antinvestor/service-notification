@@ -130,6 +130,7 @@ func (bs *BaseTestSuite) createService(
 		cfg.DatabaseMigrate = false
 	}
 
+	cfg.EventsPriorityQueueURL = "mem://notification.priority." + util.RandomAlphaNumericString(8)
 	cfg.DatabasePrimaryURL = []string{testDS.String()}
 	cfg.DatabaseReplicaURL = []string{testDS.String()}
 
@@ -141,14 +142,15 @@ func (bs *BaseTestSuite) createService(
 		frame.WithConfig(&cfg),
 		frame.WithDatastore(),
 		frametests.WithNoopDriver())
+	t.Cleanup(func() { internaltests.StopWhenIdle(svc) })
 
 	profileCli, tenancyCli := NewPeerClients(t)
 
 	// Get managers from service (similar to main.go pattern)
 	workMan := svc.WorkManager()
 	dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
-	evtsMan := svc.EventsManager()
 	qMan := svc.QueueManager()
+	evtsMan := events.NewLaneManager(svc.EventsManager(), qMan, cfg.EventsPriorityQueueURL)
 
 	// Initialise repositories (same as main.go lines 79-84)
 	notificationRepo := repository.NewNotificationRepository(ctx, dbPool, workMan)
@@ -159,13 +161,13 @@ func (bs *BaseTestSuite) createService(
 	routeRepo := repository.NewRouteRepository(ctx, dbPool, workMan)
 
 	// Register event handlers with proper dependencies (same as main.go lines 92-98)
-	svc.Init(ctx, frame.WithRegisterEvents(
-		events.NewNotificationSave(ctx, evtsMan, notificationRepo),
+	svc.Init(ctx, append(evtsMan.Options(), frame.WithRegisterEvents(
+		events.NewNotificationSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 		events.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 		events.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
-		events.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli),
+		events.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
 		events.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
-		events.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli, notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)))
+		events.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli, notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)))...)
 
 	// Get absolute path to migrations directory using source file location
 	// This file is in apps/default/service/tests, so migrations are at ../../migrations/0001
@@ -195,6 +197,7 @@ func (bs *BaseTestSuite) createService(
 		routeRepo,
 		business.WithStaffChecker(authz.NewStaffChecker(svc.SecurityManager().GetAuthorizer(ctx))),
 		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
+		business.WithPriorityTemplates(cfg.PriorityTemplates...),
 	)
 
 	// Package all resources for easy reuse
@@ -228,6 +231,7 @@ func (bs *BaseTestSuite) restrictedDS(t *testing.T, ownerDS data.DSN) (data.DSN,
 	cfg.DatabaseReplicaURL = []string{ownerDS.String()}
 
 	ctx, owner := frame.NewServiceWithContext(ctx, frame.WithConfig(&cfg), frame.WithDatastore(), frametests.WithNoopDriver())
+	t.Cleanup(func() { internaltests.StopWhenIdle(owner) })
 	owner.Init(ctx)
 	require.NoError(t, repository.Migrate(ctx, owner.DatastoreManager(), "../../migrations/0001"))
 	require.NoError(t, owner.Run(ctx, ""))

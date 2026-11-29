@@ -97,6 +97,12 @@ func (event *NotificationOutQueue) Execute(ctx context.Context, payload any) err
 		return err
 	}
 
+	// A redelivered delivery step must not publish again once delivery has started.
+	if nStatus.DeliveryStarted() {
+		logger.WithField("status_id", nStatus.GetID()).Debug("delivery already started, skipping duplicate")
+		return nil
+	}
+
 	language, err := event.languageRepo.GetByID(ctx, n.LanguageID)
 	if err != nil {
 		logger.WithError(err).WithField("language_id", n.LanguageID).Warn("could not get language")
@@ -171,11 +177,16 @@ func (event *NotificationOutQueue) Execute(ctx context.Context, payload any) err
 
 	nStatus.GenID(ctx)
 
-	// Queue out notification status for further processing
-	err = event.eventMan.Emit(ctx, NotificationStatusSaveEvent, nStatus)
-	if err != nil {
-		logger.WithError(err).Error("could not emit status save event")
-		return err
+	// The message is already on the route's queue. Failing here would redeliver this step
+	// and publish it again (the skip above only sees IN_PROCESS once this status is
+	// saved), so a lost status is logged, not retried: the integration's own reports
+	// move the status on.
+	//
+	// Remaining window (at-least-once): two deliveries of this step running at the same
+	// time, both before this status is saved, both publish. The routing claim makes
+	// such duplicates rare (only queue redelivery of this one step).
+	if err = event.eventMan.Emit(ctx, NotificationStatusSaveEvent, nStatus); err != nil {
+		logger.WithError(err).Error("published, but could not emit the in-process status")
 	}
 
 	logger.Debug("event handler completed successfully")

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"time"
+
 	"github.com/pitabwire/frame/v3/config"
 )
 
@@ -18,4 +20,18 @@ type NotificationConfig struct {
 	// SensitiveTemplates are template names whose content (one-time codes) is returned
 	// only to the recipient and to internal services.
 	SensitiveTemplates []string `envDefault:"template.profilev1.contact.verification" env:"SENSITIVE_TEMPLATES" envSeparator:","`
+
+	// EventsPriorityQueueURL is the queue of the priority lane: sends using a template in
+	// PriorityTemplates are processed from it, by their own consumer, instead of behind the
+	// bulk backlog on EVENTS_QUEUE_URL. Empty keeps every send on EVENTS_QUEUE_URL.
+	EventsPriorityQueueURL string `envDefault:"" env:"EVENTS_PRIORITY_QUEUE_URL"`
+	// PriorityTemplates are the template names whose sends are latency critical (one-time
+	// codes, contact verification).
+	// RoutingClaimTimeout is how long a routing claim stands before the notification may
+	// be claimed and routed again (a redelivered save, Release or the sweeper). Keep it
+	// well above the worst queue lag: a claim ends only once a routing step ran.
+	RoutingClaimTimeout time.Duration `envDefault:"15m" env:"ROUTING_CLAIM_TIMEOUT"`
+	// RoutingSweepMaxAge is the oldest release the routing sweeper acts on.
+	RoutingSweepMaxAge time.Duration `envDefault:"1h" env:"ROUTING_SWEEP_MAX_AGE"`
+	PriorityTemplates  []string      `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
 }
