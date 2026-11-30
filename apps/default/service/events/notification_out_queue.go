@@ -1,12 +1,10 @@
 package events
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"text/template"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"buf.build/gen/go/antinvestor/profile/connectrpc/go/v2/profile/v1/profilev1connect"
@@ -15,6 +13,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/antinvestor/service-notification/pkg/constants"
+	"github.com/antinvestor/service-notification/pkg/templating"
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/frame/v3/queue"
@@ -260,17 +259,9 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 }
 
 // renderTemplate executes one template body against the notification payload.
+// See package templating for how html bodies escape and sanitise values.
 func renderTemplate(name, body string, payload data.JSONMap) (string, error) {
-	tmpl, err := template.New(name).Parse(body)
-	if err != nil {
-		return "", fmt.Errorf("template %s: %w", name, err)
-	}
-
-	var out bytes.Buffer
-	if err = tmpl.Execute(&out, map[string]any(payload)); err != nil {
-		return "", fmt.Errorf("template %s: %w", name, err)
-	}
-	return out.String(), nil
+	return templating.Render(name, body, payload)
 }
 
 func (event *NotificationOutQueue) extendWithSupportContacts(ctx context.Context, n *models.Notification) (map[string]string, error) {

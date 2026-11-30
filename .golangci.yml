@@ -59,6 +59,8 @@ linters:
       locale: UK
       ignore-rules:
         - organizer # iCalendar ORGANIZER property (RFC 5545)
+        - color # CSS keywords (color, background-color) in the HTML sanitiser policy
+        - center # CSS keyword (text-align: center) in the HTML sanitiser policy
     nakedret:
       max-func-lines: 60
     prealloc:

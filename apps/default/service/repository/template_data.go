@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/pitabwire/frame/v3/datastore"
@@ -16,6 +17,20 @@ type TemplateDataRepository interface {
 	// GetByTemplateLanguageAndType returns the single data row for a (template, language, channel type).
 	// Returns gorm.ErrRecordNotFound when it does not exist.
 	GetByTemplateLanguageAndType(ctx context.Context, templateId, languageId, dataType string) (*models.TemplateData, error)
+	// ListBodiesByType returns every stored body of one type across all partitions,
+	// with its template's name, ordered by id. It is for process-local checks.
+	ListBodiesByType(ctx context.Context, dataType string) ([]TemplateBody, error)
+}
+
+// TemplateBody is one stored template body with the identifiers needed to report on it.
+type TemplateBody struct {
+	ID           string
+	TemplateID   string
+	TemplateName string
+	LanguageID   string
+	TenantID     string
+	PartitionID  string
+	Detail       string
 }
 
 type templateDataRepository struct {
@@ -57,4 +72,19 @@ func (tr *templateDataRepository) GetByTemplateLanguageAndType(ctx context.Conte
 		return nil, err
 	}
 	return &templateData, nil
+}
+
+func (tr *templateDataRepository) ListBodiesByType(ctx context.Context, dataType string) ([]TemplateBody, error) {
+	var bodies []TemplateBody
+	err := tr.Pool().DB(SystemScope(ctx, "check stored template bodies"), true).
+		Table("template_data AS td").
+		Select("td.id, td.template_id, t.name AS template_name, td.language_id, td.tenant_id, td.partition_id, td.detail").
+		Joins("LEFT JOIN templates t ON t.id = td.template_id AND t.deleted_at IS NULL").
+		Where("td.type = ? AND td.deleted_at IS NULL", dataType).
+		Order("td.id").
+		Scan(&bodies).Error
+	if err != nil {
+		return nil, fmt.Errorf("list %s template bodies: %w", dataType, err)
+	}
+	return bodies, nil
 }

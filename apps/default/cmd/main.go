@@ -64,6 +64,16 @@ func main() {
 	svc.Setup().RegisterFunc(setup.NameMigrate, func(ctx context.Context) error {
 		return repository.Migrate(ctx, svc.DatastoreManager(), cfg.GetDatabaseMigrationPath())
 	})
+	// Advisory: log stored html template bodies html/template cannot render. Never fails.
+	svc.Setup().RegisterFunc(setup.NameVerify, func(ctx context.Context) error {
+		dbPool, dbErr := requireDatastore(ctx, svc)
+		if dbErr != nil {
+			util.Log(ctx).WithError(dbErr).Warn("skipping stored html template check")
+			return nil
+		}
+		business.ReportStoredHTMLTemplates(ctx, repository.NewTemplateDataRepository(ctx, dbPool, svc.WorkManager()))
+		return nil
+	})
 	defer svc.Stop(ctx)
 	log := util.Log(ctx)
 

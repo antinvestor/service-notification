@@ -148,3 +148,37 @@ func (s *NotificationOutQueueTestSuite) createServiceWithTemplates(t *testing.T,
 	dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 	return ctx, templateDataRepo, repository.NewTemplateRepository(ctx, dbPool, svc.WorkManager())
 }
+
+func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_EscapesPayloadInHTMLBodyOnly() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, templateDataRepo, templateRepo := s.createServiceWithTemplates(t, dep)
+
+		tmpl := &models.Template{Name: "template.test.workspace.invite"}
+		require.NoError(t, templateRepo.Create(ctx, tmpl))
+		const lang = "9bsv0s23l8og00vgjqa0"
+		require.NoError(t, templateDataRepo.Create(ctx, &models.TemplateData{
+			TemplateID: tmpl.GetID(), LanguageID: lang, Type: models.MessageBodyHTMLKey,
+			Detail:  `<p>Join <b>{{.company}}</b></p><a href="{{.link}}">Accept</a>`,
+			Subject: "Invite to {{.company}}",
+		}))
+		require.NoError(t, templateDataRepo.Create(ctx, &models.TemplateData{
+			TemplateID: tmpl.GetID(), LanguageID: lang, Type: models.MessageBodyTextKey,
+			Detail: "Join {{.company}}: {{.link}}",
+		}))
+
+		event := &NotificationOutQueue{templateDataRepo: templateDataRepo, templateRepo: templateRepo}
+		n := &models.Notification{TemplateID: tmpl.GetID(), LanguageID: lang,
+			NotificationType: models.RouteTypeEmailForm, Payload: data.JSONMap{
+				"company": `<a href="https://evil">Acme & Co</a>`,
+				"link":    "javascript:alert(1)",
+			}}
+
+		messageMap, err := event.formatOutboundNotification(ctx, util.Log(ctx), n, nil)
+		require.NoError(t, err)
+		require.Equal(t,
+			`<p>Join <b>&lt;a href=&#34;https://evil&#34;&gt;Acme &amp; Co&lt;/a&gt;</b></p><a href="#ZgotmplZ">Accept</a>`,
+			messageMap[models.MessageBodyHTMLKey])
+		require.Equal(t, `Join <a href="https://evil">Acme & Co</a>: javascript:alert(1)`, messageMap[models.MessageBodyTextKey])
+		require.Equal(t, `Invite to <a href="https://evil">Acme & Co</a>`, messageMap[models.ExtraKeySubject])
+	})
+}
