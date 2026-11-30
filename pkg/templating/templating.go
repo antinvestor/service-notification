@@ -8,7 +8,8 @@
 //
 // The one exception is a top-level payload key ending in "_html" (for example
 // "report_html"). Its value is HTML the caller wants rendered: it is passed
-// through a strict allowlist sanitiser and then inserted as trusted markup.
+// through a strict allowlist sanitiser (which keeps a few inline styles with
+// constrained values) and then inserted as trusted markup.
 // Nested keys are not treated this way.
 //
 // Every other body type and the subject are not HTML: they use text/template
@@ -21,6 +22,7 @@ import (
 	"fmt"
 	htmltemplate "html/template"
 	"io"
+	"regexp"
 	"strings"
 	"text/template"
 
@@ -35,11 +37,24 @@ const (
 	TrustedHTMLSuffix = "_html"
 )
 
-// trustedHTMLPolicy allows basic formatting, headings, lists, tables and links
-// to http, https and mailto only. It allows no images, no style or class
-// attributes, no event handlers, and drops script, style and the document head
-// together with their contents.
+// trustedHTMLPolicy allows basic formatting, headings, lists, tables, links to
+// http, https and mailto only, and a small set of inline style properties whose
+// values must match the patterns below. It allows no images, no class
+// attributes, no event handlers, and drops script, style elements and the
+// document head together with their contents. Keep it identical to the
+// opportunities notify.SanitizeHTML policy.
 var trustedHTMLPolicy = newTrustedHTMLPolicy()
+
+var (
+	styleColor      = regexp.MustCompile(`^(#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\))$`)
+	styleFontWeight = regexp.MustCompile(`^(normal|bold|[1-9]00)$`)
+	styleFontSize   = regexp.MustCompile(`^\d{1,3}(\.\d{1,2})?(px|em)$`)
+	styleTextAlign  = regexp.MustCompile(`^(left|right|center)$`)
+	styleBox        = regexp.MustCompile(`^(0|\d{1,3}px)( (0|\d{1,3}px)){0,3}$`)
+	styleBorder     = regexp.MustCompile(`^\d{1,2}px solid #([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$`)
+	styleWidth      = regexp.MustCompile(`^\d{1,4}(px|%)$`)
+	styleLineHeight = regexp.MustCompile(`^\d(\.\d{1,2})?$|^\d{1,3}px$`)
+)
 
 func newTrustedHTMLPolicy() *bluemonday.Policy {
 	p := bluemonday.NewPolicy()
@@ -52,6 +67,14 @@ func newTrustedHTMLPolicy() *bluemonday.Policy {
 	)
 	p.AllowAttrs("colspan", "rowspan").Matching(bluemonday.Integer).OnElements("th", "td")
 	p.AllowAttrs("href").OnElements("a")
+	p.AllowStyles("color", "background-color").Matching(styleColor).Globally()
+	p.AllowStyles("font-weight").Matching(styleFontWeight).Globally()
+	p.AllowStyles("font-size").Matching(styleFontSize).Globally()
+	p.AllowStyles("text-align").Matching(styleTextAlign).Globally()
+	p.AllowStyles("margin", "padding").Matching(styleBox).Globally()
+	p.AllowStyles("border").Matching(styleBorder).Globally()
+	p.AllowStyles("width").Matching(styleWidth).Globally()
+	p.AllowStyles("line-height").Matching(styleLineHeight).Globally()
 	p.AllowURLSchemes("http", "https", "mailto")
 	p.RequireParseableURLs(true)
 	p.AllowRelativeURLs(false)

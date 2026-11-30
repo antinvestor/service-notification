@@ -51,8 +51,8 @@ func TestRender_TrustedHTMLVariableIsSanitisedNotEscaped(t *testing.T) {
 			want:  `<div>reldata</div>`,
 		},
 		{
-			name:  "style attribute, class and style element are removed",
-			value: `<p style="font-weight:bold" class="big">t</p><style>p{}</style>`,
+			name:  "disallowed style, class and style element are removed",
+			value: `<p style="position:fixed" class="big">t</p><style>p{}</style>`,
 			want:  `<div><p>t</p></div>`,
 		},
 		{
@@ -162,4 +162,44 @@ func TestCheckHTML(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestRender_TrustedHTMLKeepsOnlyAllowlistedInlineStyles(t *testing.T) {
+	render := func(t *testing.T, style string) string {
+		t.Helper()
+		got, err := templating.Render(templating.HTMLBodyType, `{{.report_html}}`,
+			map[string]any{"report_html": `<td style="` + style + `">x</td>`})
+		require.NoError(t, err)
+		return got
+	}
+
+	kept := []struct{ in, want string }{
+		{in: "color:#0f172a;font-size:13px;margin:0 0 12px 0", want: "color: #0f172a; font-size: 13px; margin: 0 0 12px 0"},
+		{in: "border:1px solid #e2e8f0;padding:10px;text-align:center;width:20%", want: "border: 1px solid #e2e8f0; padding: 10px; text-align: center; width: 20%"},
+		{in: "background-color:rgb(248,250,252);font-weight:700;line-height:1.45", want: "background-color: rgb(248,250,252); font-weight: 700; line-height: 1.45"},
+	}
+	for _, tc := range kept {
+		t.Run("kept "+tc.in, func(t *testing.T) {
+			require.Equal(t, `<td style="`+tc.want+`">x</td>`, render(t, tc.in))
+		})
+	}
+
+	dropped := []string{
+		"background-color:url(https://evil/x.png)",
+		"width:expression(alert(1))",
+		"position:fixed",
+		"color:red",
+		"border:1px dashed #000",
+		"background-image:url(x)",
+		"font-size:9999px",
+	}
+	for _, style := range dropped {
+		t.Run("dropped "+style, func(t *testing.T) {
+			require.Equal(t, `<td>x</td>`, render(t, style))
+		})
+	}
+
+	t.Run("disallowed declarations are dropped, allowed ones kept", func(t *testing.T) {
+		require.Equal(t, `<td style="color: #fff">x</td>`, render(t, "position:fixed;color:#fff;background-image:url(x)"))
+	})
 }
