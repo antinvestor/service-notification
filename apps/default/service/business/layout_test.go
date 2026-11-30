@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -485,6 +486,10 @@ func (s *LayoutSuite) TestPreview_RefusesRunawayRenders() {
 			{"oversized text", business.LayoutPreviewRequest{Text: `{{range 50000}}{{printf "%1000s" "x"}}{{end}}`}},
 			{"oversized subject", business.LayoutPreviewRequest{Subject: `{{range 100}}{{printf "%100s" "x"}}{{end}}`}},
 			{"wide printf subject", business.LayoutPreviewRequest{Subject: `{{printf "%999999999d" 1}}`}},
+			{"straight-line css value actions", business.LayoutPreviewRequest{
+				HTML:    `<p style="color:` + strings.Repeat(`{{.v}}`, 40_000) + `">`,
+				Payload: map[string]any{"v": strings.Repeat("a", 256<<10-1) + ";"},
+			}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

@@ -58,6 +58,7 @@ func TestRender_LimitsStopRunawayTemplates(t *testing.T) {
 		bigList[i] = i
 	}
 	big := strings.Repeat("x", 200_000)
+	cssBomb := strings.Repeat("a", 256<<10-1) + ";"
 	cases := []struct {
 		name    string
 		kind    string
@@ -85,8 +86,19 @@ func TestRender_LimitsStopRunawayTemplates(t *testing.T) {
 			map[string]any{"list": bigList}, templating.ErrTooMuchWork},
 		{"eq on large strings", templating.HTMLBodyType, `{{range 100000}}{{if eq $.a $.b}}{{end}}{{end}}`,
 			map[string]any{"a": big, "b": big}, templating.ErrTooMuchWork},
-		{"piped large strings", "text", `{{range 100000}}{{$t := $.a | len}}{{end}}`,
-			map[string]any{"a": big}, templating.ErrTooMuchWork},
+		{"piped large strings", "text", `{{range 100000}}{{$t := $.a | eq $.b}}{{end}}`,
+			map[string]any{"a": big, "b": big}, templating.ErrTooMuchWork},
+		// The third review's repros: straight-line actions, no loop, whose escaper
+		// reads the whole value and writes only ZgotmplZ.
+		{"css value actions", templating.HTMLBodyType,
+			`<p style="color:` + strings.Repeat(`{{.v}}`, 40_000) + `">`, map[string]any{"v": cssBomb}, templating.ErrTooMuchWork},
+		{"attribute name actions", templating.HTMLBodyType,
+			`<p ` + strings.Repeat(`{{.v}} `, 40_000) + `>`, map[string]any{"v": cssBomb}, templating.ErrTooMuchWork},
+		{"fewer css value actions", templating.HTMLBodyType,
+			`<p style="color:` + strings.Repeat(`{{.v}}`, 10_000) + `">`, map[string]any{"v": cssBomb}, templating.ErrTooMuchWork},
+		// Text writes what it reads, so the output cap stops it first.
+		{"text actions", "text", strings.Repeat(`{{.v}}`, 40_000), map[string]any{"v": cssBomb}, templating.ErrOutputTooLarge},
+		{"actions before html", "text", strings.Repeat(`{{.v | html}}`, 40_000), map[string]any{"v": cssBomb}, templating.ErrOutputTooLarge},
 		{"nested escaping", "text", `{{html (html (html (html .x)))}}`,
 			map[string]any{"x": strings.Repeat("&", 100_000)}, templating.ErrFunctionInputTooLarge},
 	}
@@ -121,6 +133,10 @@ func TestRender_LimitsKeepOrdinaryTemplatesWorking(t *testing.T) {
 		{"template call without data", "text", `{{define "n"}}[{{.}}]{{end}}{{template "n"}}`, `[<no value>]`},
 		{"printf", "text", `{{printf "%-5s|%05.1f" .name 3.14159}}`, `Ann  |003.1`},
 		{"html in text", "text", `{{html "<b>"}}`, `&lt;b&gt;`},
+		{"html last in html", templating.HTMLBodyType, `<p>{{.name | html}}</p><a href="/?q={{.name | urlquery}}">x</a>`,
+			`<p>Ann</p><a href="/?q=Ann">x</a>`},
+		{"len and index of a list in a loop stay cheap", "text",
+			`{{range 50000}}{{$n := len $.items}}{{$i := index $.items 0}}{{end}}{{len .items}}`, `3`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

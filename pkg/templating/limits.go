@@ -6,6 +6,7 @@ import (
 	htmltemplate "html/template"
 	"io"
 	"reflect"
+	"slices"
 	"text/template"
 	"text/template/parse"
 	"time"
@@ -21,6 +22,8 @@ import (
 //     of output;
 //   - every iteration of a range and every {{template}} call costs a step
 //     (a guard runs at the start of each range body);
+//   - every action that writes a value charges the value's size before
+//     html/template escapes it;
 //   - every function call charges the size of its arguments, and printf, print,
 //     println, html, js and urlquery charge the size of what they return, to a
 //     work budget in bytes; they also refuse oversized string input, and printf
@@ -281,6 +284,7 @@ func guardTrees(trees []*parse.Tree) {
 			continue
 		}
 		var pipes []*parse.PipeNode
+		actions := map[*parse.PipeNode]bool{}
 		var ranges []*parse.RangeNode
 		var calls []*parse.TemplateNode
 		walkTree(tree.Root, func(node parse.Node) {
@@ -298,6 +302,7 @@ func guardTrees(trees []*parse.Tree) {
 			switch n := node.(type) {
 			case *parse.ActionNode:
 				pipes = append(pipes, n.Pipe)
+				actions[n.Pipe] = true
 			case *parse.IfNode:
 				pipes = append(pipes, n.Pipe)
 			case *parse.WithNode:
@@ -314,7 +319,7 @@ func guardTrees(trees []*parse.Tree) {
 				continue
 			}
 			seen[p] = true
-			chargePipe(tree, p)
+			chargePipe(tree, p, actions[p])
 		}
 		for _, r := range ranges {
 			guard := &parse.IfNode{BranchNode: parse.BranchNode{
@@ -339,23 +344,58 @@ func guardTrees(trees []*parse.Tree) {
 
 // chargePipe wraps the non-literal arguments of every function call in the
 // pipeline in a charge, and charges every value piped into a function.
-func chargePipe(tree *parse.Tree, p *parse.PipeNode) {
-	cmds := make([]*parse.CommandNode, 0, len(p.Cmds)*2)
+//
+// When the pipeline is an action that writes its value (output), the value is
+// charged as well, before it is written: html/template escapes it afterwards,
+// and some escapers (CSS values, attribute names) read all of it but write
+// only ZgotmplZ, so the output cap alone would not bound them. The charge goes
+// before a trailing html or urlquery, which html/template requires to be last.
+//
+// len, index and slice take constant time whatever their container's size, so
+// their arguments are not charged.
+func chargePipe(tree *parse.Tree, p *parse.PipeNode, output bool) {
+	cmds := make([]*parse.CommandNode, 0, len(p.Cmds)*2+1)
 	for i, cmd := range p.Cmds {
-		if i > 0 {
+		name := callName(cmd)
+		if i > 0 && !constantTimeFuncs[name] {
 			// The previous command's result is the last argument of this one.
 			cmds = append(cmds, guardCommand(tree, cmd.Pos, chargeFunc))
 		}
-		if len(cmd.Args) > 1 {
-			if _, isCall := cmd.Args[0].(*parse.IdentifierNode); isCall {
-				for j, arg := range cmd.Args[1:] {
-					cmd.Args[j+1] = chargeArg(tree, arg)
-				}
+		if name != "" && !constantTimeFuncs[name] {
+			for j, arg := range cmd.Args[1:] {
+				cmd.Args[j+1] = chargeArg(tree, arg)
 			}
 		}
 		cmds = append(cmds, cmd)
 	}
+	if output && len(p.Decl) == 0 && len(cmds) > 0 {
+		at := len(cmds)
+		for at > 0 && predefinedEscapers[callName(cmds[at-1])] {
+			at--
+		}
+		if at > 0 && callName(cmds[at-1]) != chargeFunc {
+			cmds = slices.Insert(cmds, at, guardCommand(tree, p.Pos, chargeFunc))
+		}
+	}
 	p.Cmds = cmds
+}
+
+// predefinedEscapers are the functions html/template requires at the end of a
+// pipeline.
+var predefinedEscapers = map[string]bool{"html": true, "urlquery": true}
+
+// constantTimeFuncs do constant work whatever the size of their arguments.
+var constantTimeFuncs = map[string]bool{"len": true, "index": true, "slice": true}
+
+// callName is the function a command calls, or "" when it is not a call.
+func callName(cmd *parse.CommandNode) string {
+	if len(cmd.Args) == 0 {
+		return ""
+	}
+	if ident, ok := cmd.Args[0].(*parse.IdentifierNode); ok {
+		return ident.Ident
+	}
+	return ""
 }
 
 func chargeArg(tree *parse.Tree, arg parse.Node) parse.Node {
