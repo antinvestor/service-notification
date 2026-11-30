@@ -8,6 +8,7 @@ import (
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"github.com/antinvestor/service-notification/pkg/attachment"
+	"github.com/antinvestor/service-notification/pkg/templating"
 	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/rs/xid"
@@ -28,7 +29,7 @@ const (
 	MessageBodyTextKey    = "text"
 	MessageBodyDefaultKey = "default"
 	// MessageBodyHTMLKey is the HTML email body type; it is rendered with html/template.
-	MessageBodyHTMLKey = "html"
+	MessageBodyHTMLKey = templating.HTMLBodyType
 
 	// ExtraKeyWhatsAppTemplate carries the JSON-encoded WhatsApp template definition
 	// (template.extra["whatsapp"]) to the WhatsApp integration.

@@ -70,6 +70,16 @@ func TestRenderTemplate_EscapesPayloadInHTMLBodyOnly(t *testing.T) {
 			want:    `<html><body style="margin:0"><h1>Hi</h1><a href="https://x.example/?a=1&amp;b=2">x</a></body></html>`,
 		},
 		{
+			name: "html: _html variable renders sanitised markup, other variables still escaped",
+			kind: models.MessageBodyHTMLKey,
+			body: `<p>Score {{.overall_score}}</p>{{if .report_html}}<hr/><div>{{.report_html}}</div>{{end}}`,
+			payload: data.JSONMap{
+				"overall_score": "<b>82</b>",
+				"report_html":   `<h2>Strengths</h2><ul><li onclick="x()">Go</li></ul><script>steal()</script>`,
+			},
+			want: `<p>Score &lt;b&gt;82&lt;/b&gt;</p><hr/><div><h2>Strengths</h2><ul><li>Go</li></ul></div>`,
+		},
+		{
 			name:    "text: values are not HTML-escaped",
 			kind:    models.MessageBodyTextKey,
 			body:    `Join {{.company}} at {{.link}}`,

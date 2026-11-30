@@ -13,6 +13,10 @@
 //     are contextually escaped, the template's own markup is kept as is, and
 //     unsafe URL values (javascript:) in href/src become "#ZgotmplZ". Values
 //     are plain text; do not pre-escape them or they are escaped twice.
+//     The exception is a top-level payload key ending in "_html" (for example
+//     "report_html"): its value is sanitised to an allowlist (formatting,
+//     headings, lists, tables, http/https/mailto links; no script, style,
+//     images or event handlers) and rendered as HTML.
 //   - Subject: applies to channels that carry one (email); it travels in the
 //     reserved "subject" key of the save request.
 //   - Variables: documents the payload keys the bodies use, so tests can
