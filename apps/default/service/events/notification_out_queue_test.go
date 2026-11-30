@@ -90,6 +90,7 @@ func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_Template
 
 		event := &NotificationOutQueue{
 			templateDataRepo: templateDataRepo,
+			languageRepo:     s.languageRepo(ctx),
 		}
 
 		messageMap, err := event.formatOutboundNotification(ctx, util.Log(ctx), n, make(map[string]string))
@@ -112,7 +113,8 @@ func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_WhatsApp
 			Detail: "Code {{.code}}", Subject: "Code for {{.code}}",
 		}))
 
-		event := &NotificationOutQueue{templateDataRepo: templateDataRepo, templateRepo: templateRepo}
+		event := &NotificationOutQueue{templateDataRepo: templateDataRepo, templateRepo: templateRepo,
+			languageRepo: s.languageRepo(ctx)}
 
 		n := &models.Notification{TemplateID: tmpl.GetID(), LanguageID: "9bsv0s23l8og00vgjqa0",
 			NotificationType: models.RouteTypeWhatsAppForm, Payload: data.JSONMap{"code": "9876"}}
@@ -142,6 +144,11 @@ func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_WhatsApp
 	})
 }
 
+func (s *NotificationOutQueueTestSuite) languageRepo(ctx context.Context) repository.LanguageRepository {
+	svc := frame.FromContext(ctx)
+	return repository.NewLanguageRepository(ctx, svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName), svc.WorkManager())
+}
+
 func (s *NotificationOutQueueTestSuite) createServiceWithTemplates(t *testing.T, depOpts *definition.DependencyOption) (context.Context, repository.TemplateDataRepository, repository.TemplateRepository) {
 	ctx, templateDataRepo := s.createService(t, depOpts)
 	svc := frame.FromContext(ctx)
@@ -166,7 +173,8 @@ func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_EscapesP
 			Detail: "Join {{.company}}: {{.link}}",
 		}))
 
-		event := &NotificationOutQueue{templateDataRepo: templateDataRepo, templateRepo: templateRepo}
+		event := &NotificationOutQueue{templateDataRepo: templateDataRepo, templateRepo: templateRepo,
+			languageRepo: s.languageRepo(ctx)}
 		n := &models.Notification{TemplateID: tmpl.GetID(), LanguageID: lang,
 			NotificationType: models.RouteTypeEmailForm, Payload: data.JSONMap{
 				"company": `<a href="https://evil">Acme & Co</a>`,
@@ -180,5 +188,49 @@ func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_EscapesP
 			messageMap[models.MessageBodyHTMLKey])
 		require.Equal(t, `Join <a href="https://evil">Acme & Co</a>: javascript:alert(1)`, messageMap[models.MessageBodyTextKey])
 		require.Equal(t, `Invite to <a href="https://evil">Acme & Co</a>`, messageMap[models.ExtraKeySubject])
+	})
+}
+
+// A send that falls back to the root partition's template carries the sender's own
+// language row, while the template's bodies are stored against the root partition's
+// row for the same code.
+func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_MatchesTemplateLanguageByCode() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, templateDataRepo, templateRepo := s.createServiceWithTemplates(t, dep)
+		languageRepo := s.languageRepo(ctx)
+
+		partitionEnglish := &models.Language{Name: "English (partition)", Code: "en"}
+		partitionEnglish.TenantID = "d7tenantcccccccccccc"
+		partitionEnglish.PartitionID = "d7partcccccccccccccc"
+		require.NoError(t, languageRepo.Create(ctx, partitionEnglish))
+		partitionSwahili := &models.Language{Name: "Swahili (partition)", Code: "sw"}
+		require.NoError(t, languageRepo.Create(ctx, partitionSwahili))
+
+		event := &NotificationOutQueue{templateDataRepo: templateDataRepo, templateRepo: templateRepo, languageRepo: languageRepo}
+
+		cases := []struct {
+			name       string
+			languageID string
+			want       string
+			wantErr    string
+		}{
+			{name: "same language row", languageID: "9bsv0s23l8og00vgjqa0", want: "Your contact verification code is : 42 and will expire at noon"},
+			{name: "another partition's row for the same code", languageID: partitionEnglish.GetID(), want: "Your contact verification code is : 42 and will expire at noon"},
+			{name: "a language the template has no body for", languageID: partitionSwahili.GetID(), wantErr: "no content"},
+			{name: "an unknown language row", languageID: "no-such-language", wantErr: "no content"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				n := &models.Notification{TemplateID: "9bsv0s23l8og00vgjq90", LanguageID: tc.languageID,
+					Payload: data.JSONMap{"code": "42", "expiryDate": "noon"}}
+				got, err := event.formatOutboundNotification(ctx, util.Log(ctx), n, nil)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.want, got[models.MessageBodyTextKey])
+			})
+		}
 	})
 }

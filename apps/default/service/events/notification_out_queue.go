@@ -207,7 +207,11 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 		return nil, errors.New("no template id specified and no message body supplied")
 	}
 
-	tmplDataList, err := event.templateDataRepo.GetByTemplateIDAndLanguage(ctx, n.LanguageID, n.TemplateID)
+	// The template was resolved for the sender's partition when the notification was
+	// queued and may be the root partition's shared copy, which the notification's own
+	// tenancy cannot read; it is read by id under the system scope.
+	tmplCtx := repository.SystemScope(ctx, "render the template a notification was queued with")
+	tmplDataList, err := event.templateDataFor(tmplCtx, n)
 	if err != nil {
 		logger.WithError(err).WithFields(map[string]any{
 			"template_id": n.TemplateID,
@@ -242,7 +246,7 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 
 	// WhatsApp business-initiated messages need a Meta-approved template; carry its
 	// definition (template.extra["whatsapp"]) to the integration so it can send one.
-	tmpl, err := event.templateRepo.GetByID(ctx, n.TemplateID)
+	tmpl, err := event.templateRepo.GetByID(tmplCtx, n.TemplateID)
 	if err != nil {
 		logger.WithError(err).WithField("template_id", n.TemplateID).Error("could not get template")
 		return nil, err
@@ -256,6 +260,24 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 	}
 
 	return templateMap, nil
+}
+
+// templateDataFor returns the notification's template bodies in its language: by
+// language id, else by language code, since a template from another partition (the
+// root partition's shared copy) is stored against that partition's language row.
+func (event *NotificationOutQueue) templateDataFor(ctx context.Context, n *models.Notification) ([]*models.TemplateData, error) {
+	list, err := event.templateDataRepo.GetByTemplateIDAndLanguage(ctx, n.LanguageID, n.TemplateID)
+	if err != nil || len(list) > 0 {
+		return list, err
+	}
+	language, err := event.languageRepo.GetByID(ctx, n.LanguageID)
+	if err != nil {
+		if data.ErrorIsNoRows(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return event.templateDataRepo.GetByTemplateIDAndLanguageCode(ctx, language.Code, n.TemplateID)
 }
 
 // renderTemplate executes one template body against the notification payload.

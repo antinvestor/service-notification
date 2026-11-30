@@ -134,6 +134,7 @@ func main() {
 		business.WithStaffChecker(authz.NewStaffChecker(sm.GetAuthorizer(ctx))),
 		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
 		business.WithPriorityTemplates(cfg.PriorityTemplates...),
+		business.WithRootTemplatePartition(cfg.RootTemplateTenantID, cfg.RootTemplatePartitionID),
 		business.WithRoutingClaimTimeout(cfg.RoutingClaimTimeout))
 
 	// Setup Connect server
