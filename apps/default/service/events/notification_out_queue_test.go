@@ -77,7 +77,7 @@ func (s *NotificationOutQueueTestSuite) createService(t *testing.T, depOpts *def
 
 func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_TemplateDataLookupAndRender() {
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
-		ctx, templateDataRepo := s.createService(t, dep)
+		ctx, templateDataRepo, templateRepo := s.createServiceWithTemplates(t, dep)
 
 		n := &models.Notification{
 			TemplateID: "9bsv0s23l8og00vgjq90",
@@ -90,6 +90,7 @@ func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_Template
 
 		event := &NotificationOutQueue{
 			templateDataRepo: templateDataRepo,
+			templateRepo:     templateRepo,
 			languageRepo:     s.languageRepo(ctx),
 		}
 
@@ -230,6 +231,64 @@ func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_MatchesT
 				}
 				require.NoError(t, err)
 				require.Equal(t, tc.want, got[models.MessageBodyTextKey])
+			})
+		}
+	})
+}
+
+// A notification renders only a template of its own partition or of the root
+// partition; a template id that points at another partition is refused.
+func (s *NotificationOutQueueTestSuite) Test_formatOutboundNotification_RefusesTemplatesOfOtherPartitions() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, templateDataRepo, templateRepo := s.createServiceWithTemplates(t, dep)
+		const english = "9bsv0s23l8og00vgjqa0"
+
+		partitionA := repository.TemplateOwner{TenantID: "d7tenantaaaaaaaaaaaa", PartitionID: "d7partaaaaaaaaaaaaaa"}
+		partitionB := repository.TemplateOwner{TenantID: "d7tenantbbbbbbbbbbbb", PartitionID: "d7partbbbbbbbbbbbbbb"}
+		sameTenantOtherPartition := repository.TemplateOwner{TenantID: partitionA.TenantID, PartitionID: "d7partaaaaaaaaaaaaa2"}
+
+		seed := func(owner repository.TemplateOwner, body string) string {
+			tmpl := &models.Template{Name: "template.test.guard." + util.RandomAlphaNumericString(6)}
+			tmpl.TenantID, tmpl.PartitionID = owner.TenantID, owner.PartitionID
+			require.NoError(t, templateRepo.Create(ctx, tmpl))
+			td := &models.TemplateData{TemplateID: tmpl.GetID(), LanguageID: english, Type: models.MessageBodyTextKey, Detail: body}
+			td.TenantID, td.PartitionID = owner.TenantID, owner.PartitionID
+			require.NoError(t, templateDataRepo.Create(ctx, td))
+			return tmpl.GetID()
+		}
+
+		event := &NotificationOutQueue{templateDataRepo: templateDataRepo, templateRepo: templateRepo,
+			languageRepo: s.languageRepo(ctx), rootTemplates: repository.PlatformRootTemplates()}
+
+		cases := []struct {
+			name         string
+			template     repository.TemplateOwner
+			notification repository.TemplateOwner
+			wantBody     string
+		}{
+			{name: "own partition renders", template: partitionA, notification: partitionA, wantBody: "own"},
+			{name: "root partition renders", template: repository.PlatformRootTemplates(), notification: partitionA, wantBody: "root"},
+			{name: "another tenant's partition is refused", template: partitionB, notification: partitionA},
+			{name: "another partition of the same tenant is refused", template: sameTenantOtherPartition, notification: partitionA},
+			{name: "a notification without tenancy is not checked", template: partitionB, wantBody: "other"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body := tc.wantBody
+				if body == "" {
+					body = "must not render"
+				}
+				n := &models.Notification{TemplateID: seed(tc.template, body), LanguageID: english}
+				n.TenantID, n.PartitionID = tc.notification.TenantID, tc.notification.PartitionID
+
+				got, err := event.formatOutboundNotification(ctx, util.Log(ctx), n, nil)
+				if tc.wantBody == "" {
+					require.ErrorIs(t, err, errTemplateTenancy)
+					require.Nil(t, got)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.wantBody, got[models.MessageBodyTextKey])
 			})
 		}
 	})

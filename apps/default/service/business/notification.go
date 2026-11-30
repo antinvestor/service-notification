@@ -19,6 +19,7 @@ import (
 	"github.com/pitabwire/frame/v3/data"
 	fevents "github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/frame/v3/security"
+	"github.com/pitabwire/frame/v3/telemetry"
 	"github.com/pitabwire/frame/v3/workerpool"
 	"github.com/pitabwire/util"
 )
@@ -59,9 +60,8 @@ func NewNotificationBusiness(_ context.Context,
 		sensitiveTemplates:     map[string]struct{}{},
 		priorityTemplates:      map[string]struct{}{},
 		routingClaimTimeout:    events.DefaultRoutingClaimTimeout,
-		rootTemplates: repository.TemplateOwner{
-			TenantID: PlatformRootTenantID, PartitionID: PlatformRootPartitionID,
-		},
+		rootTemplates:          repository.PlatformRootTemplates(),
+		legacyTemplateLookups:  newLegacyTemplateLookupCounter(),
 	}
 	for _, opt := range opts {
 		opt(nb)
@@ -138,9 +138,10 @@ func (nb *notificationBusiness) callerIsService(ctx context.Context) (bool, erro
 
 // rerouteReleased routes a released notification that was never routed (the routing
 // emit was lost), through the same claim the save handler takes, so a routing still in
-// flight (claim within its timeout) is not doubled.
+// flight (claim within its timeout) is not doubled. Inbound notifications are not
+// sent anywhere, so they are never re-routed.
 func (nb *notificationBusiness) rerouteReleased(ctx context.Context, logger *util.LogEntry, n *models.Notification) error {
-	if routedBeforeMarkers(n) {
+	if !n.OutBound || routedBeforeMarkers(n) {
 		return nil
 	}
 	claimed, err := nb.notificationRepo.ClaimRouting(ctx, n.GetID(), nb.routingClaimTimeout)
@@ -208,6 +209,8 @@ type notificationBusiness struct {
 	routeRepo              repository.RouteRepository
 	// rootTemplates is the tenancy whose templates every partition falls back to.
 	rootTemplates repository.TemplateOwner
+	// legacyTemplateLookups counts sends that needed the legacy template lookup.
+	legacyTemplateLookups telemetry.Counter
 }
 
 func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificationv1.Notification) (*commonv1.StatusResponse, error) {
