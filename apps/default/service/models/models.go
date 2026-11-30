@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
@@ -487,4 +488,41 @@ func NewFallbackNotification(ctx context.Context, parent *Notification, channel 
 	child.ID = utility.DeterministicID("fb", parent.GetID())
 	child.GenID(ctx)
 	return child
+}
+
+// Email layout actions recorded on each version.
+const (
+	LayoutActionSaved      = "saved"
+	LayoutActionRolledBack = "rolled_back"
+	LayoutActionDeleted    = "deleted"
+)
+
+// EmailLayout is one version of a partition's email layout. Versions are only ever
+// appended: a save, a rollback (a copy of an older version) and a delete (a marker
+// without content) each add the partition's next version, so the table is also the
+// audit trail of layout changes (CreatedBy is the profile that made the change).
+// The partition's layout is its highest version, unless that version is a delete.
+type EmailLayout struct {
+	data.BaseModel
+
+	// LayoutVersion numbers a partition's versions from 1.
+	LayoutVersion int `gorm:"not null"`
+	// VersionKey is tenant_id/partition_id/layout_version: unique, so two concurrent
+	// changes cannot both write the same version.
+	VersionKey string `gorm:"type:varchar(160);not null;uniqueIndex"`
+	Action     string `gorm:"type:varchar(20);not null"`
+	// SourceVersion is the version a rollback copied.
+	SourceVersion int
+	HTML          string `gorm:"type:text"`
+	TextHeader    string `gorm:"type:text"`
+	TextFooter    string `gorm:"type:text"`
+	Brand         data.JSONMap
+}
+
+// TableName keeps the layout versions in email_layouts.
+func (*EmailLayout) TableName() string { return "email_layouts" }
+
+// EmailLayoutVersionKey is the unique key of a partition's layout version.
+func EmailLayoutVersionKey(tenantID, partitionID string, version int) string {
+	return fmt.Sprintf("%s/%s/%d", tenantID, partitionID, version)
 }

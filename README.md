@@ -33,6 +33,13 @@ for ant investor
 Cloudflare Email Service only offers implicit TLS: `SMTP_SERVER_HOST=smtp.mx.cloudflare.net`,
 `SMTP_SERVER_PORT=465`, `SMTP_SERVER_ACCESS_KEY=api_token`, `SMTP_SERVER_SECRET_KEY=<API token>`.
 
+## Email layouts
+
+Every HTML email is placed in its partition's email layout (logo, colours, footer and
+links), with a built-in platform layout by default. A partition admin sets one up with a
+single `PUT /layout` call carrying the brand variables. See
+[docs/email-layouts.md](docs/email-layouts.md).
+
 ## Channels and routing
 
 A notification is routed by the recipient contact type and the routes configured for

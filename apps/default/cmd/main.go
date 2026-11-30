@@ -20,13 +20,16 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/business"
 	events2 "github.com/antinvestor/service-notification/apps/default/service/events"
 	"github.com/antinvestor/service-notification/apps/default/service/handlers"
+	"github.com/antinvestor/service-notification/apps/default/service/layouts"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/frame/v3/security/authorizer"
 	connectInterceptors "github.com/pitabwire/frame/v3/security/interceptors/connect"
+	"github.com/pitabwire/frame/v3/security/interceptors/httptor"
 	"github.com/pitabwire/frame/v3/setup"
+	"github.com/pitabwire/frame/v3/tenancy"
 	"github.com/pitabwire/frame/v3/workerpool"
 	"github.com/pitabwire/util"
 )
@@ -127,6 +130,14 @@ func main() {
 	templateRepo := repository.NewTemplateRepository(ctx, dbPool, workMan)
 	templateDataRepo := repository.NewTemplateDataRepository(ctx, dbPool, workMan)
 	routeRepo := repository.NewRouteRepository(ctx, dbPool, workMan)
+	layoutRepo := repository.NewLayoutRepository(ctx, dbPool, workMan)
+
+	// Email layouts: resolved per partition (own, then ancestors in the tenant, then the
+	// platform layout) and cached; a change drops the tenant's cached layouts.
+	layoutResolver := layouts.NewResolver(layoutRepo, tenancyCli,
+		layouts.WithDefaultLayout(cfg.EmailLayoutDefaultEnabled),
+		layouts.WithCacheTTL(cfg.EmailLayoutCacheTTL))
+	layoutBusiness := business.NewLayoutBusiness(layoutRepo, layoutResolver)
 
 	// Create business logic with all dependencies
 	notificationBusiness := business.NewNotificationBusiness(ctx, workMan, evtsMan, profileCli, tenancyCli,
@@ -138,7 +149,7 @@ func main() {
 		business.WithRoutingClaimTimeout(cfg.RoutingClaimTimeout))
 
 	// Setup Connect server
-	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness)
+	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness, layoutBusiness)
 
 	// Runtime only — permission manifests publish on the setup Job path above.
 	if timingErr := events2.ValidateRoutingTiming(cfg.RoutingClaimTimeout, cfg.RoutingSweepMaxAge); timingErr != nil {
@@ -172,7 +183,8 @@ func main() {
 			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
 			events2.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli,
 				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo,
-				events2.WithOutQueueRootTemplates(cfg.RootTemplateTenantID, cfg.RootTemplatePartitionID))),
+				events2.WithOutQueueRootTemplates(cfg.RootTemplateTenantID, cfg.RootTemplatePartitionID),
+				events2.WithOutQueueLayouts(layoutResolver))),
 	)
 
 	svc.Init(ctx, serviceOptions...)
@@ -207,7 +219,8 @@ func setupTenancyClient(
 }
 
 // setupConnectServer initialises and configures the Connect RPC server.
-func setupConnectServer(ctx context.Context, sm security.Manager, workMan workerpool.Manager, notificationBusiness business.NotificationBusiness) http.Handler {
+func setupConnectServer(ctx context.Context, sm security.Manager, workMan workerpool.Manager,
+	notificationBusiness business.NotificationBusiness, layoutBusiness business.LayoutBusiness) http.Handler {
 
 	// Create handler with injected dependencies
 	implementation := handlers.NewNotificationServer(workMan, notificationBusiness)
@@ -239,6 +252,17 @@ func setupConnectServer(ctx context.Context, sm security.Manager, workMan worker
 	// included), so allow more than connect v2's 4 MiB default per message.
 	connecthttp.Mount(mux, server, connecthttp.WithReadMaxBytes(maxRequestMessageBytes))
 	mux.Handle("/openapi.yaml", apis.NewOpenAPIHandler(notificationAPISpecFile, nil))
+
+	// Email layout API (JSON over HTTP): the same authentication, partition access check
+	// and database tenancy binding as the Connect API (in that order); the handler
+	// checks layout_manage / template_view.
+	layoutAPI := httptor.AuthenticationMiddleware(
+		httptor.TenancyAccessMiddleware(
+			tenancy.ClaimsMiddleware(handlers.NewLayoutServer(layoutBusiness, functionChecker).Handler(), nil),
+			tenancyAccessChecker),
+		sm.GetAuthenticator(ctx))
+	mux.Handle(handlers.LayoutPathPrefix, layoutAPI)
+	mux.Handle(handlers.LayoutPathPrefix+"/", layoutAPI)
 
 	return mux
 }

@@ -19,6 +19,7 @@ x-service-permissions:
   - notification_status_update
   - template_manage
   - template_view
+  - layout_manage
 paths:
   /notification.v1.NotificationService/Receive: {}
   /notification.v1.NotificationService/Release: {}

@@ -67,6 +67,7 @@ class service_notification implements Namespace {
     granted_notification_status_update: (profile_user | service_notification)[]
     granted_template_manage: (profile_user | service_notification)[]
     granted_template_view: (profile_user | service_notification)[]
+    granted_layout_manage: (profile_user | service_notification)[]
   }
 
   permits = {
@@ -120,6 +121,12 @@ class service_notification implements Namespace {
       this.related.operator.includes(ctx.subject) ||
       this.related.viewer.includes(ctx.subject) ||
       this.related.granted_template_view.includes(ctx.subject),
+
+    layout_manage: (ctx: Context): boolean =>
+      this.related.admin.includes(ctx.subject) ||
+      this.related.owner.includes(ctx.subject) ||
+      this.related.service.includes(ctx.subject) ||
+      this.related.granted_layout_manage.includes(ctx.subject),
   }
 }
 `

@@ -17,6 +17,9 @@ const (
 	PermissionNotificationStatusUpdate = "notification_status_update"
 	PermissionTemplateManage           = "template_manage"
 	PermissionTemplateView             = "template_view"
+	// PermissionLayoutManage changes the partition's email layout. Reading it needs
+	// layout_manage or template_view.
+	PermissionLayoutManage = "layout_manage"
 )
 
 // Granted relation constants for direct permission grants in the OPL.
@@ -31,6 +34,7 @@ const (
 	GrantedNotificationStatusUpdate = "granted_notification_status_update"
 	GrantedTemplateManage           = "granted_template_manage"
 	GrantedTemplateView             = "granted_template_view"
+	GrantedLayoutManage             = "granted_layout_manage"
 )
 
 // Role constants.
@@ -51,11 +55,13 @@ var RolePermissions = map[string][]string{ //nolint:gochecknoglobals // permissi
 		PermissionNotificationSend, PermissionNotificationRelease,
 		PermissionNotificationSearch, PermissionNotificationStatusView,
 		PermissionNotificationStatusUpdate, PermissionTemplateManage, PermissionTemplateView,
+		PermissionLayoutManage,
 	},
 	RoleAdmin: {
 		PermissionNotificationSend, PermissionNotificationRelease,
 		PermissionNotificationSearch, PermissionNotificationStatusView,
 		PermissionNotificationStatusUpdate, PermissionTemplateManage, PermissionTemplateView,
+		PermissionLayoutManage,
 	},
 	RoleOperator: {
 		PermissionNotificationSend, PermissionNotificationRelease,
@@ -73,5 +79,6 @@ var RolePermissions = map[string][]string{ //nolint:gochecknoglobals // permissi
 		PermissionNotificationSend, PermissionNotificationRelease,
 		PermissionNotificationSearch, PermissionNotificationStatusView,
 		PermissionNotificationStatusUpdate, PermissionTemplateManage, PermissionTemplateView,
+		PermissionLayoutManage,
 	},
 }

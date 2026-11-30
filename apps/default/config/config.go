@@ -40,4 +40,12 @@ type NotificationConfig struct {
 	// platform root partition).
 	RootTemplateTenantID    string `envDefault:"c2f4j7au6s7f91uqnojg" env:"ROOT_TEMPLATE_TENANT_ID"`
 	RootTemplatePartitionID string `envDefault:"c2f4j7au6s7f91uqnokg" env:"ROOT_TEMPLATE_PARTITION_ID"`
+
+	// EmailLayoutDefaultEnabled wraps the html email bodies of partitions without a
+	// layout of their own (or an ancestor's) in the platform's built-in layout. When
+	// false those bodies are sent exactly as rendered.
+	EmailLayoutDefaultEnabled bool `envDefault:"true" env:"EMAIL_LAYOUT_DEFAULT_ENABLED"`
+	// EmailLayoutCacheTTL bounds how long a resolved email layout is reused. A change
+	// applies at once on the replica that made it and within this time on the others.
+	EmailLayoutCacheTTL time.Duration `envDefault:"2m" env:"EMAIL_LAYOUT_CACHE_TTL"`
 }
