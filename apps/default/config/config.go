@@ -34,4 +34,10 @@ type NotificationConfig struct {
 	// RoutingSweepMaxAge is the oldest release the routing sweeper acts on.
 	RoutingSweepMaxAge time.Duration `envDefault:"1h" env:"ROUTING_SWEEP_MAX_AGE"`
 	PriorityTemplates  []string      `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
+
+	// RootTemplateTenantID and RootTemplatePartitionID name the partition whose
+	// templates every partition falls back to when it has no copy of its own (the
+	// platform root partition).
+	RootTemplateTenantID    string `envDefault:"c2f4j7au6s7f91uqnojg" env:"ROOT_TEMPLATE_TENANT_ID"`
+	RootTemplatePartitionID string `envDefault:"c2f4j7au6s7f91uqnokg" env:"ROOT_TEMPLATE_PARTITION_ID"`
 }

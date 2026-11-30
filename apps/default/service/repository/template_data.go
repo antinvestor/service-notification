@@ -14,6 +14,10 @@ type TemplateDataRepository interface {
 	datastore.BaseRepository[*models.TemplateData]
 	GetByTemplateID(ctx context.Context, templateId ...string) ([]*models.TemplateData, error)
 	GetByTemplateIDAndLanguage(ctx context.Context, languageId string, templateId ...string) ([]*models.TemplateData, error)
+	// GetByTemplateIDAndLanguageCode is GetByTemplateIDAndLanguage matching the language
+	// by code: language rows are per partition, so a template from another partition
+	// carries that partition's language ids.
+	GetByTemplateIDAndLanguageCode(ctx context.Context, languageCode string, templateId ...string) ([]*models.TemplateData, error)
 	// GetByTemplateLanguageAndType returns the single data row for a (template, language, channel type).
 	// Returns gorm.ErrRecordNotFound when it does not exist.
 	GetByTemplateLanguageAndType(ctx context.Context, templateId, languageId, dataType string) (*models.TemplateData, error)
@@ -57,6 +61,19 @@ func (tr *templateDataRepository) GetByTemplateID(ctx context.Context, templateI
 func (tr *templateDataRepository) GetByTemplateIDAndLanguage(ctx context.Context, languageId string, templateId ...string) ([]*models.TemplateData, error) {
 	var templateDataList []*models.TemplateData
 	err := tr.Pool().DB(ctx, true).Where("language_id = ? AND template_id IN ?", languageId, templateId).Find(&templateDataList).Error
+	if err != nil {
+		return nil, err
+	}
+	return templateDataList, nil
+}
+
+func (tr *templateDataRepository) GetByTemplateIDAndLanguageCode(ctx context.Context, languageCode string, templateId ...string) ([]*models.TemplateData, error) {
+	var templateDataList []*models.TemplateData
+	err := tr.Pool().DB(ctx, true).
+		Joins("JOIN languages ON languages.id = template_data.language_id AND languages.deleted_at IS NULL").
+		Where("languages.code = ? AND template_data.template_id IN ?", languageCode, templateId).
+		Order("template_data.id").
+		Find(&templateDataList).Error
 	if err != nil {
 		return nil, err
 	}

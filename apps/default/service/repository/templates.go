@@ -8,6 +8,8 @@ import (
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/workerpool"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type TemplateRepository interface {
@@ -19,6 +21,36 @@ type TemplateRepository interface {
 	// partition. It bypasses tenancy: callers use it to recognise templates, never to
 	// return their content.
 	IDsByName(ctx context.Context, names ...string) ([]string, error)
+	// GetByNameIn returns the oldest template with the given name owned by exactly
+	// owner's tenant and partition, whatever the caller's own tenancy. Returns
+	// gorm.ErrRecordNotFound when that partition has no such template.
+	GetByNameIn(ctx context.Context, name string, owner TemplateOwner) (*models.Template, error)
+}
+
+// TemplateOwner is the tenant and partition a template row belongs to.
+type TemplateOwner struct {
+	TenantID    string
+	PartitionID string
+}
+
+// Valid reports whether both the tenant and the partition are set.
+func (o TemplateOwner) Valid() bool {
+	return o.TenantID != "" && o.PartitionID != ""
+}
+
+// TemplatesVisibleTo is the search predicate for the templates a caller in owner's
+// partition sees: its own, plus the root partition's templates whose name the
+// caller's partition does not define (its own copy shadows the root copy). Run it
+// under SystemScope: row-level security would hide the root rows.
+func TemplatesVisibleTo(owner, root TemplateOwner) clause.Expression {
+	if owner == root {
+		return gorm.Expr("(templates.tenant_id = ? AND templates.partition_id = ?)", owner.TenantID, owner.PartitionID)
+	}
+	return gorm.Expr(`((templates.tenant_id = ? AND templates.partition_id = ?)
+		OR (templates.tenant_id = ? AND templates.partition_id = ? AND templates.name NOT IN (
+			SELECT own.name FROM templates own
+			WHERE own.tenant_id = ? AND own.partition_id = ? AND own.deleted_at IS NULL)))`,
+		owner.TenantID, owner.PartitionID, root.TenantID, root.PartitionID, owner.TenantID, owner.PartitionID)
 }
 
 type templateRepository struct {
@@ -55,4 +87,17 @@ func (tr *templateRepository) IDsByName(ctx context.Context, names ...string) ([
 		return nil, fmt.Errorf("template ids by name: %w", err)
 	}
 	return ids, nil
+}
+
+func (tr *templateRepository) GetByNameIn(ctx context.Context, name string, owner TemplateOwner) (*models.Template, error) {
+	template := models.Template{}
+	// The partition is named explicitly, so the read must not also be filtered by the
+	// caller's own tenancy (a fallback to the root partition crosses it).
+	err := tr.Pool().DB(SystemScope(ctx, "resolve template by name in a partition"), true).
+		Where("name = ? AND tenant_id = ? AND partition_id = ?", name, owner.TenantID, owner.PartitionID).
+		Order("created_at ASC").First(&template).Error
+	if err != nil {
+		return nil, err
+	}
+	return &template, nil
 }

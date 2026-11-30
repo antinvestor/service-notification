@@ -59,6 +59,9 @@ func NewNotificationBusiness(_ context.Context,
 		sensitiveTemplates:     map[string]struct{}{},
 		priorityTemplates:      map[string]struct{}{},
 		routingClaimTimeout:    events.DefaultRoutingClaimTimeout,
+		rootTemplates: repository.TemplateOwner{
+			TenantID: PlatformRootTenantID, PartitionID: PlatformRootPartitionID,
+		},
 	}
 	for _, opt := range opts {
 		opt(nb)
@@ -203,6 +206,8 @@ type notificationBusiness struct {
 	templateRepo           repository.TemplateRepository
 	templateDataRepo       repository.TemplateDataRepository
 	routeRepo              repository.RouteRepository
+	// rootTemplates is the tenancy whose templates every partition falls back to.
+	rootTemplates repository.TemplateOwner
 }
 
 func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificationv1.Notification) (*commonv1.StatusResponse, error) {
@@ -232,7 +237,7 @@ func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificat
 
 	templateID := ""
 	if message.GetTemplate() != "" {
-		t, err0 := nb.templateRepo.GetByName(ctx, message.GetTemplate())
+		t, err0 := nb.resolveTemplate(ctx, message.GetTemplate())
 		if err0 != nil {
 			logger.WithError(err0).Warn("could not get template")
 			return nil, err0
@@ -665,7 +670,9 @@ func (nb *notificationBusiness) convertTemplatesToAPI(ctx context.Context, langu
 
 	if language != nil {
 
-		templateDataList, err = nb.templateDataRepo.GetByTemplateIDAndLanguage(ctx, language.GetID(), templateIDList...)
+		// By code: a root template's bodies are stored against the root partition's
+		// language rows, not the caller's.
+		templateDataList, err = nb.templateDataRepo.GetByTemplateIDAndLanguageCode(ctx, language.Code, templateIDList...)
 		if err != nil {
 			return nil, err
 		}
@@ -744,9 +751,19 @@ func (nb *notificationBusiness) TemplateSearch(ctx context.Context, searchQuery 
 		}
 	}
 
+	// A caller in a partition sees its partition's templates and the root partition's
+	// shared ones it does not override. Both are named explicitly, so the reads run
+	// under the system scope instead of the caller's row-level security, which would
+	// hide the root rows.
+	readCtx := ctx
+	if owner, ok := callerTemplateOwner(ctx); ok {
+		searchOpts = append(searchOpts, data.WithSearchClauses(repository.TemplatesVisibleTo(owner, nb.rootTemplates)))
+		readCtx = repository.SystemScope(ctx, "template search")
+	}
+
 	query := data.NewSearchQuery(searchOpts...)
 
-	templateList, err := nb.templateRepo.Search(ctx, query)
+	templateList, err := nb.templateRepo.Search(readCtx, query)
 	if err != nil {
 		return err
 	}
@@ -761,7 +778,7 @@ func (nb *notificationBusiness) TemplateSearch(ctx context.Context, searchQuery 
 			return res.Error()
 		}
 
-		finalRes, convErr := nb.convertTemplatesToAPI(ctx, language, res.Item())
+		finalRes, convErr := nb.convertTemplatesToAPI(readCtx, language, res.Item())
 		if convErr != nil {
 			return convErr
 		}
@@ -821,16 +838,32 @@ func checkTemplateBodies(name, languageCode string, channels map[string]string) 
 	return nil
 }
 
-// upsertTemplate returns the template with the given name, creating it if absent. When it already
-// exists, extra is merged over the stored extra map. The returned bool is true if the row was created.
+// upsertTemplate returns the template with the given name in the caller's partition,
+// creating it there if absent; it never reads or changes another partition's template
+// (the root partition's included) of the same name. When it already exists, extra is
+// merged over the stored extra map. The returned bool is true if the row was created.
+// An unauthenticated context (security disabled) keeps the previous lookup.
 func (nb *notificationBusiness) upsertTemplate(ctx context.Context, name string, extra map[string]any) (*models.Template, bool, error) {
-	template, err := nb.templateRepo.GetByName(ctx, name)
+	owner, hasOwner := callerTemplateOwner(ctx)
+	if !hasOwner && security.ClaimsFromContext(ctx) != nil {
+		return nil, false, errNoPartitionScope()
+	}
+
+	var template *models.Template
+	var err error
+	if hasOwner {
+		template, err = nb.templateRepo.GetByNameIn(ctx, name, owner)
+	} else {
+		template, err = nb.templateRepo.GetByName(ctx, name)
+	}
 	if err != nil {
 		if !data.ErrorIsNoRows(err) {
 			return nil, false, err
 		}
 
 		template = &models.Template{Name: name, Extra: extra}
+		template.TenantID = owner.TenantID
+		template.PartitionID = owner.PartitionID
 		if err = nb.templateRepo.Create(ctx, template); err != nil {
 			return nil, false, err
 		}
@@ -859,21 +892,26 @@ func (nb *notificationBusiness) upsertTemplate(ctx context.Context, name string,
 	return template, false, nil
 }
 
-// upsertTemplateData writes the body (and subject) for one (template, language, channel type).
-func (nb *notificationBusiness) upsertTemplateData(ctx context.Context, templateID, languageID, dataType, detail, subject string) error {
+// upsertTemplateData writes the body (and subject) for one (template, language, channel
+// type). New rows belong to the template's tenancy.
+func (nb *notificationBusiness) upsertTemplateData(ctx context.Context, template *models.Template, languageID, dataType, detail, subject string) error {
+	templateID := template.GetID()
 	templateData, err := nb.templateDataRepo.GetByTemplateLanguageAndType(ctx, templateID, languageID, dataType)
 	if err != nil {
 		if !data.ErrorIsNoRows(err) {
 			return err
 		}
 
-		return nb.templateDataRepo.Create(ctx, &models.TemplateData{
+		row := &models.TemplateData{
 			TemplateID: templateID,
 			LanguageID: languageID,
 			Type:       dataType,
 			Detail:     detail,
 			Subject:    subject,
-		})
+		}
+		row.TenantID = template.TenantID
+		row.PartitionID = template.PartitionID
+		return nb.templateDataRepo.Create(ctx, row)
 	}
 
 	templateData.Detail = detail
@@ -924,7 +962,7 @@ func (nb *notificationBusiness) TemplateSave(ctx context.Context, req *notificat
 	}
 
 	for dataType, detail := range channels {
-		err = nb.upsertTemplateData(ctx, template.GetID(), language.GetID(), dataType, detail, subject)
+		err = nb.upsertTemplateData(ctx, template, language.GetID(), dataType, detail, subject)
 		if err != nil {
 			return nil, err
 		}
