@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	tenancyv1 "buf.build/gen/go/antinvestor/tenancy/protocolbuffers/go/tenancy/v1"
 	"connectrpc.com/connect/v2"
@@ -45,18 +46,23 @@ var (
 	layoutOther      = repository.TemplateOwner{TenantID: "d8tenantuuuuuuuuuuuu", PartitionID: "d8otheroooooooooooooo"}
 )
 
-// fakePartitions is the tenancy service's view of the partition tree.
+// fakePartitions is the tenancy service's view of the partition tree. Like the
+// tenancy service, GetPartitionParents returns at most fakeParentsDepth ancestors,
+// from the top down, without those the caller may not see (hidden).
 type fakePartitions struct {
-	mu    sync.Mutex
-	calls int
-	tree  map[string]*tenancyv1.PartitionObject
+	mu     sync.Mutex
+	calls  int
+	tree   map[string]*tenancyv1.PartitionObject
+	hidden map[string]bool
 }
+
+const fakeParentsDepth = 5
 
 func newFakePartitions() *fakePartitions {
 	p := func(owner repository.TemplateOwner, parent string) *tenancyv1.PartitionObject {
 		return &tenancyv1.PartitionObject{Id: owner.PartitionID, TenantId: owner.TenantID, ParentId: parent}
 	}
-	return &fakePartitions{tree: map[string]*tenancyv1.PartitionObject{
+	return &fakePartitions{hidden: map[string]bool{}, tree: map[string]*tenancyv1.PartitionObject{
 		rootOwner.PartitionID:        p(rootOwner, ""),
 		layoutRoot.PartitionID:       p(layoutRoot, rootOwner.PartitionID),
 		layoutChild.PartitionID:      p(layoutChild, layoutRoot.PartitionID),
@@ -65,7 +71,8 @@ func newFakePartitions() *fakePartitions {
 	}}
 }
 
-func (f *fakePartitions) GetPartition(_ context.Context, req *tenancyv1.GetPartitionRequest) (*tenancyv1.GetPartitionResponse, error) {
+func (f *fakePartitions) GetPartitionParents(_ context.Context, req *tenancyv1.GetPartitionParentsRequest) (
+	*tenancyv1.GetPartitionParentsResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
@@ -73,7 +80,19 @@ func (f *fakePartitions) GetPartition(_ context.Context, req *tenancyv1.GetParti
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, "no such partition")
 	}
-	return &tenancyv1.GetPartitionResponse{Data: p}, nil
+	if f.hidden[p.GetId()] {
+		return nil, connect.NewError(connect.CodePermissionDenied, "not visible")
+	}
+	var parents []*tenancyv1.PartitionObject
+	for depth := 0; depth < fakeParentsDepth && p.GetParentId() != ""; depth++ {
+		if p, ok = f.tree[p.GetParentId()]; !ok {
+			break
+		}
+		if !f.hidden[p.GetId()] {
+			parents = append([]*tenancyv1.PartitionObject{p}, parents...)
+		}
+	}
+	return &tenancyv1.GetPartitionParentsResponse{Data: parents}, nil
 }
 
 type layoutEnv struct {
@@ -448,6 +467,35 @@ func (s *LayoutSuite) TestPreview() {
 	})
 }
 
+// Preview renders whatever a viewer sends it under the same limits as a send, so
+// a runaway sample is refused quickly instead of exhausting the API pod.
+func (s *LayoutSuite) TestPreview_RefusesRunawayRenders() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		e := s.env(t, dep, true)
+		viewer := userIn(e.ctx, layoutChild)
+		bomb := `{{range 5000000}}<p>{{$.Brand.Name}}</p>{{end}}{{.Content}}`
+		cases := []struct {
+			name string
+			req  business.LayoutPreviewRequest
+		}{
+			{"range bomb layout", business.LayoutPreviewRequest{Layout: &templating.Layout{HTML: bomb}}},
+			{"oversized html", business.LayoutPreviewRequest{HTML: `{{range 50000}}{{printf "%1000s" "x"}}{{end}}`}},
+			{"looping html", business.LayoutPreviewRequest{HTML: `{{range 2000000000}}{{end}}`}},
+			{"oversized text", business.LayoutPreviewRequest{Text: `{{range 50000}}{{printf "%1000s" "x"}}{{end}}`}},
+			{"oversized subject", business.LayoutPreviewRequest{Subject: `{{range 100}}{{printf "%100s" "x"}}{{end}}`}},
+			{"wide printf subject", business.LayoutPreviewRequest{Subject: `{{printf "%999999999d" 1}}`}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				start := time.Now()
+				_, err := e.layouts.Preview(viewer, &tc.req)
+				require.Less(t, time.Since(start), 2*time.Second, "the preview was not stopped early")
+				requireCode(t, err, connect.CodeInvalidArgument)
+			})
+		}
+	})
+}
+
 // An ancestor the tenancy service no longer has ends the chain instead of failing
 // (and retrying) every send.
 func (s *LayoutSuite) TestMissingAncestorEndsTheChain() {
@@ -462,5 +510,70 @@ func (s *LayoutSuite) TestMissingAncestorEndsTheChain() {
 		r, err := e.resolver.Resolve(e.ctx, layoutGrandchild.TenantID, layoutGrandchild.PartitionID)
 		require.NoError(t, err)
 		require.Equal(t, "Child", r.Layout.Brand.Name)
+	})
+}
+
+// The ancestor chain is read with one tenancy call when the tree is shallow, and
+// a chain deeper than the tenancy service returns at once is read in a few calls.
+func (s *LayoutSuite) TestAncestorChainUsesFewTenancyCalls() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		e := s.env(t, dep, true)
+		_, err := e.layouts.Save(userIn(e.ctx, layoutRoot), brandLayout("Root"))
+		require.NoError(t, err)
+		e.tree.mu.Lock()
+		e.tree.calls = 0
+		e.tree.mu.Unlock()
+		r, err := e.resolver.Resolve(e.ctx, layoutGrandchild.TenantID, layoutGrandchild.PartitionID)
+		require.NoError(t, err)
+		require.Equal(t, "Root", r.Layout.Brand.Name)
+		require.Equal(t, layouts.SourceInherited, r.Source)
+		require.Equal(t, 1, e.tree.calls)
+
+		// Eight more levels under the grandchild: deeper than one call returns.
+		e.tree.mu.Lock()
+		parent := layoutGrandchild.PartitionID
+		for i := range 8 {
+			id := fmt.Sprintf("d8deep%014d", i)
+			e.tree.tree[id] = &tenancyv1.PartitionObject{Id: id, TenantId: layoutRoot.TenantID, ParentId: parent}
+			parent = id
+		}
+		e.tree.calls = 0
+		e.tree.mu.Unlock()
+
+		r, err = e.resolver.Resolve(e.ctx, layoutRoot.TenantID, parent)
+		require.NoError(t, err)
+		require.Equal(t, "Root", r.Layout.Brand.Name, "inherited through ten levels")
+		require.Equal(t, 3, e.tree.calls)
+	})
+}
+
+// An ancestor the tenancy service leaves out (one this service may not see) ends
+// the chain there: the partition does not inherit from above the gap.
+func (s *LayoutSuite) TestHiddenAncestorEndsTheChain() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		e := s.env(t, dep, true)
+		_, err := e.layouts.Save(userIn(e.ctx, layoutRoot), brandLayout("Root"))
+		require.NoError(t, err)
+		e.tree.mu.Lock()
+		// Make the partition above the root part of this tenant, with a layout, so a
+		// chain that skipped the gap would inherit it.
+		e.tree.tree[rootOwner.PartitionID].TenantId = layoutRoot.TenantID
+		e.tree.hidden[layoutRoot.PartitionID] = true
+		e.tree.mu.Unlock()
+		above := repository.TemplateOwner{TenantID: layoutRoot.TenantID, PartitionID: rootOwner.PartitionID}
+		_, err = e.layouts.Save(userIn(e.ctx, above), brandLayout("Above the gap"))
+		require.NoError(t, err)
+
+		// The grandchild's chain is grandchild, child, then the gap where the root was:
+		// neither the hidden root's layout nor the one above it applies.
+		r, err := e.resolver.Resolve(e.ctx, layoutGrandchild.TenantID, layoutGrandchild.PartitionID)
+		require.NoError(t, err)
+		require.Equal(t, layouts.SourceDefault, r.Source)
+
+		// The root itself may not be read: its own layout still applies.
+		r, err = e.resolver.Resolve(e.ctx, layoutRoot.TenantID, layoutRoot.PartitionID)
+		require.NoError(t, err)
+		require.Equal(t, "Root", r.Layout.Brand.Name)
+		require.Equal(t, layouts.SourcePartition, r.Source)
 	})
 }

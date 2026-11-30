@@ -26,11 +26,12 @@ const (
 
 type wrapPartitions struct{ err error }
 
-func (p wrapPartitions) GetPartition(_ context.Context, req *tenancyv1.GetPartitionRequest) (*tenancyv1.GetPartitionResponse, error) {
+func (p wrapPartitions) GetPartitionParents(_ context.Context, _ *tenancyv1.GetPartitionParentsRequest) (
+	*tenancyv1.GetPartitionParentsResponse, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
-	return &tenancyv1.GetPartitionResponse{Data: &tenancyv1.PartitionObject{Id: req.GetId(), TenantId: wrapTenant}}, nil
+	return &tenancyv1.GetPartitionParentsResponse{}, nil
 }
 
 type wrapEnv struct {
@@ -182,5 +183,42 @@ func (s *NotificationOutQueueTestSuite) Test_Layout_UnavailableIsRetryable() {
 		n.TenantID, n.PartitionID = wrapTenant, wrapPartition
 		_, err := e.event.formatOutboundNotification(e.ctx, util.Log(e.ctx), n, nil)
 		require.ErrorIs(t, err, errLayoutUnavailable)
+	})
+}
+
+// A notification on another channel never resolves a layout, so it neither waits
+// for nor fails on the tenancy service, and its html body is left as rendered.
+func (s *NotificationOutQueueTestSuite) Test_Layout_NonEmailDoesNotResolve() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		e := s.wrapEnv(t, dep)
+		e.event.layouts = layouts.NewResolver(e.layoutRepo, wrapPartitions{err: errors.New("tenancy down")})
+		tmpl := e.template(t, nil, contentBodies)
+		for _, kind := range []string{models.RouteTypeSMSForm, models.RouteTypeWhatsAppForm, "push"} {
+			n := &models.Notification{TemplateID: tmpl.GetID(), LanguageID: wrapLanguage,
+				NotificationType: kind, Payload: data.JSONMap{"name": "x"}}
+			n.TenantID, n.PartitionID = wrapTenant, wrapPartition
+			out, err := e.event.formatOutboundNotification(e.ctx, util.Log(e.ctx), n, nil)
+			if kind == models.RouteTypeWhatsAppForm {
+				// WhatsApp needs its own template definition; what matters is that the
+				// layout was not the reason it failed.
+				require.NotErrorIs(t, err, errLayoutUnavailable, kind)
+				continue
+			}
+			require.NoError(t, err, kind)
+			require.Equal(t, `<p>Hi x</p>`, out[models.MessageBodyHTMLKey], kind)
+			require.Equal(t, "Hi x", out[models.MessageBodyTextKey], kind)
+		}
+	})
+}
+
+// EMAIL_LAYOUT_DEFAULT_ENABLED=false turns off the built-in layout only: a
+// partition's own layout still wraps its emails.
+func (s *NotificationOutQueueTestSuite) Test_Layout_DefaultOffStillAppliesPartitionLayout() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		e := s.wrapEnv(t, dep, layouts.WithDefaultLayout(false))
+		e.saveLayout(t, templating.Layout{HTML: `<div>{{.Content}}</div>`, TextFooter: "footer"})
+		out := e.render(t, e.template(t, nil, contentBodies), models.RouteTypeEmailForm)
+		require.Equal(t, `<div><p>Hi Ann &amp; Bob</p></div>`, out[models.MessageBodyHTMLKey])
+		require.Equal(t, "Hi Ann & Bob\n\nfooter", out[models.MessageBodyTextKey])
 	})
 }

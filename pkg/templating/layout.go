@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"text/template"
@@ -243,12 +244,15 @@ func validateLayoutText(problems *LayoutError, field, body string, brand Brand) 
 // parseLayout parses a layout's html and checks its structure: no named
 // templates and the content slot exactly once, as a top-level {{.Content}}.
 func parseLayout(body string) (*htmltemplate.Template, error) {
-	tmpl, err := htmltemplate.New(layoutTemplateName).Parse(body)
+	tmpl, err := htmltemplate.New(layoutTemplateName).Funcs(safeFuncs()).Parse(body)
 	if err != nil {
 		return nil, err
 	}
 	if len(tmpl.Templates()) > 1 {
 		return nil, errors.New("{{define}} and {{block}} are not supported in a layout")
+	}
+	if err = checkLayoutTree(tmpl.Tree); err != nil {
+		return nil, err
 	}
 	if tmpl.Tree == nil || tmpl.Tree.Root == nil {
 		return nil, fmt.Errorf("must contain the content slot %s", ContentSlot)
@@ -260,7 +264,6 @@ func parseLayout(body string) (*htmltemplate.Template, error) {
 		}
 	}
 	uses := 0
-	var walkErr error
 	walkTree(tmpl.Tree.Root, func(node parse.Node) {
 		switch n := node.(type) {
 		case *parse.FieldNode:
@@ -275,21 +278,38 @@ func parseLayout(body string) (*htmltemplate.Template, error) {
 			if slices.Contains(n.Field, layoutContentField) {
 				uses++
 			}
-		case *parse.TemplateNode:
-			walkErr = errors.New("{{template}} is not supported in a layout")
 		}
 	})
-	if walkErr != nil {
-		return nil, walkErr
-	}
 	switch {
 	case slots == 0 && uses == 0:
 		return nil, fmt.Errorf("must contain the content slot %s", ContentSlot)
 	case slots != 1 || uses != 1:
-		return nil, fmt.Errorf("must contain the content slot %s exactly once, outside {{if}}, {{range}} and {{with}}",
+		return nil, fmt.Errorf("must contain the content slot %s exactly once, outside {{if}} and {{with}}",
 			ContentSlot)
 	}
 	return tmpl, nil
+}
+
+// checkLayoutTree refuses {{range}} and {{template}}: a layout has no lists to
+// loop over and no other templates to call, and both are ways to make a small
+// layout render without end on every send.
+func checkLayoutTree(tree *parse.Tree) error {
+	if tree == nil || tree.Root == nil {
+		return nil
+	}
+	var err error
+	walkTree(tree.Root, func(node parse.Node) {
+		if err != nil {
+			return
+		}
+		switch node.(type) {
+		case *parse.RangeNode:
+			err = errors.New("{{range}} is not supported in a layout: layouts have no lists to loop over")
+		case *parse.TemplateNode:
+			err = errors.New("{{template}} is not supported in a layout")
+		}
+	})
+	return err
 }
 
 // isContentSlot reports whether node is exactly {{.Content}}.
@@ -371,7 +391,7 @@ var contentMarker = func() string {
 // own output for unsafe markup.
 func executeLayout(tmpl *htmltemplate.Template, brand Brand, subject, content string) (string, error) {
 	var out bytes.Buffer
-	err := tmpl.Execute(&out, layoutData{
+	err := tmpl.Execute(newCappedWriter(&out, MaxLayoutRenderedBytes), layoutData{
 		//nolint:gosec // G203: a marker replaced by the body below; the body is the trusted render of a template.
 		Content: htmltemplate.HTML(contentMarker),
 		Brand:   brand,
@@ -400,6 +420,10 @@ var (
 		"script": {}, "iframe": {}, "frame": {}, "frameset": {}, "form": {}, "input": {},
 		"button": {}, "textarea": {}, "select": {}, "object": {}, "embed": {}, "applet": {},
 		"base": {}, "link": {}, "portal": {}, "noscript": {},
+		// Raw-text elements whose content a browser does not parse as markup, but
+		// sanitisers and some email clients do: markup hidden in them is read
+		// differently by the check here and by the client.
+		"noembed": {}, "noframes": {}, "xmp": {}, "plaintext": {},
 		// Foreign content parses differently (and can animate attributes into script
 		// URLs); email clients do not render it reliably anyway.
 		"svg": {}, "math": {},
@@ -502,7 +526,7 @@ func checkURLValue(element, attr, value string) error {
 }
 
 func checkCSS(css string) error {
-	lower := strings.ToLower(css)
+	lower := strings.ToLower(normaliseCSS(css))
 	for _, bad := range forbiddenCSS {
 		if strings.Contains(lower, bad) {
 			return fmt.Errorf("%w: %q is not allowed in CSS", errUnsafeLayout, bad)
@@ -511,16 +535,80 @@ func checkCSS(css string) error {
 	return nil
 }
 
+// normaliseCSS undoes what lets a CSS keyword hide from a substring match:
+// escapes are decoded (a hex escape such as \69 or \000069 with one optional
+// trailing whitespace, and \ before any other character is that character; an
+// escaped newline is dropped), comments are removed without a trace (old
+// Internet Explorer joined exp/**/ression) and so is whitespace (a colon or
+// parenthesis after a space is still active). The result is only matched against, never
+// sent.
+func normaliseCSS(css string) string {
+	var b strings.Builder
+	b.Grow(len(css))
+	for i := 0; i < len(css); i++ {
+		c := css[i]
+		switch {
+		case c == '/' && i+1 < len(css) && css[i+1] == '*':
+			end := strings.Index(css[i+2:], "*/")
+			if end < 0 {
+				return stripSpace(b.String())
+			}
+			i += 2 + end + 1
+		case c == '\\' && i+1 < len(css):
+			i++
+			j := i
+			for j < len(css) && j-i < 6 && isHexDigit(css[j]) {
+				j++
+			}
+			if j == i {
+				// \ before a newline is a line continuation; before anything else it is
+				// that character.
+				if css[i] != '\n' && css[i] != '\r' && css[i] != '\f' {
+					b.WriteByte(css[i])
+				}
+				continue
+			}
+			code, _ := strconv.ParseUint(css[i:j], 16, 32)
+			r := rune(code)
+			if r == 0 || r > unicode.MaxRune || (r >= 0xD800 && r <= 0xDFFF) {
+				r = unicode.ReplacementChar
+			}
+			b.WriteRune(r)
+			// The whitespace that may end a hex escape is removed with the rest below.
+			i = j - 1
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return stripSpace(b.String())
+}
+
+func stripSpace(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
 func renderLayoutText(body string, brand Brand, subject string) (string, error) {
-	tmpl, err := template.New("layout_text").Parse(body)
+	tmpl, err := template.New("layout_text").Funcs(safeFuncs()).Parse(body)
 	if err != nil {
 		return "", err
 	}
 	if len(tmpl.Templates()) > 1 {
 		return "", errors.New("{{define}} and {{block}} are not supported")
 	}
+	if err = checkLayoutTree(tmpl.Tree); err != nil {
+		return "", err
+	}
 	var out bytes.Buffer
-	if err = tmpl.Execute(&out, textData{Brand: brand, Subject: subject, Year: time.Now().UTC().Year()}); err != nil {
+	if err = tmpl.Execute(newCappedWriter(&out, MaxLayoutTextRenderedBytes), textData{Brand: brand, Subject: subject, Year: time.Now().UTC().Year()}); err != nil {
 		return "", err
 	}
 	return out.String(), nil

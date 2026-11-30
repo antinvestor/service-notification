@@ -36,7 +36,7 @@ const (
 	// (template.extra["whatsapp"]) to the WhatsApp integration.
 	ExtraKeyWhatsAppTemplate = "whatsapp_template"
 	// ExtraKeySubject carries the rendered subject for channels that use one.
-	ExtraKeySubject = "subject"
+	ExtraKeySubject = templating.SubjectKind
 	// ExtraKeySupportPrefix prefixes partition support contacts merged into the message map.
 	ExtraKeySupportPrefix = "support_"
 )

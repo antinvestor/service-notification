@@ -25,7 +25,6 @@ import (
 	"io"
 	"regexp"
 	"strings"
-	"text/template"
 
 	"github.com/microcosm-cc/bluemonday"
 )
@@ -112,14 +111,17 @@ func SanitiseHTML(raw string) string {
 	return trustedHTMLPolicy.Sanitize(raw) //nolint:misspell // bluemonday API name
 }
 
-// Render executes a template body of the given type against payload.
+// Render executes a template body of the given type against payload. The output
+// is capped (MaxRenderedSubjectBytes for SubjectKind, MaxRenderedBodyBytes for
+// every other kind) and the render is bounded as described in limits.go.
 func Render(bodyType, body string, payload map[string]any) (string, error) {
 	var out bytes.Buffer
+	w := newCappedWriter(&out, outputCap(bodyType))
 	var err error
 	if bodyType == HTMLBodyType {
-		err = renderHTML(&out, body, payload)
+		err = renderHTML(w, body, payload)
 	} else {
-		err = renderText(&out, bodyType, body, payload)
+		err = renderText(w, bodyType, body, payload)
 	}
 	if err != nil {
 		return "", fmt.Errorf("template %s: %w", bodyType, err)
@@ -130,21 +132,29 @@ func Render(bodyType, body string, payload map[string]any) (string, error) {
 // CheckHTML reports whether an html body can be rendered: it must parse and
 // html/template must be able to escape it. It runs the template once against
 // an empty payload; missing variables and other execution errors are not
-// reported, only parse and escaping errors.
+// reported, only parse and escaping errors and renders that exceed the limits
+// in limits.go.
 func CheckHTML(body string) error {
-	tmpl, err := htmltemplate.New(HTMLBodyType).Parse(body)
+	tmpl, err := parseHTMLBounded(HTMLBodyType, body, newStepBudget())
 	if err != nil {
 		return err
 	}
 	var escErr *htmltemplate.Error
-	if err = tmpl.Execute(io.Discard, map[string]any{}); errors.As(err, &escErr) {
+	err = tmpl.Execute(newCappedWriter(io.Discard, MaxRenderedBodyBytes), map[string]any{})
+	if errors.As(err, &escErr) || isLimitError(err) {
 		return err
 	}
 	return nil
 }
 
+// isLimitError reports whether err is a render stopped by a limit in limits.go.
+func isLimitError(err error) bool {
+	return errors.Is(err, ErrOutputTooLarge) || errors.Is(err, ErrTooManySteps) ||
+		errors.Is(err, ErrFunctionInputTooLarge) || errors.Is(err, ErrFormatTooWide)
+}
+
 func renderText(out io.Writer, name, body string, payload map[string]any) error {
-	tmpl, err := template.New(name).Parse(body)
+	tmpl, err := parseTextBounded(name, body, newStepBudget())
 	if err != nil {
 		return err
 	}
@@ -152,7 +162,7 @@ func renderText(out io.Writer, name, body string, payload map[string]any) error 
 }
 
 func renderHTML(out io.Writer, body string, payload map[string]any) error {
-	tmpl, err := htmltemplate.New(HTMLBodyType).Parse(body)
+	tmpl, err := parseHTMLBounded(HTMLBodyType, body, newStepBudget())
 	if err != nil {
 		return err
 	}

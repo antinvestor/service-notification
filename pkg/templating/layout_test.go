@@ -32,7 +32,8 @@ func TestValidateLayout_Refusals(t *testing.T) {
 		{"no slot", templating.Layout{HTML: `<html><body>hi</body></html>`}, "must contain the content slot"},
 		{"two slots", templating.Layout{HTML: `{{.Content}}<hr>{{.Content}}`}, "exactly once"},
 		{"slot in if", templating.Layout{HTML: `{{if .Brand.Name}}{{.Content}}{{end}}`}, "exactly once"},
-		{"slot in range", templating.Layout{HTML: `{{range .Brand.Name}}{{end}}{{with .Brand}}{{$.Content}}{{end}}`}, "exactly once"},
+		{"slot in with", templating.Layout{HTML: `{{with .Brand}}{{$.Content}}{{end}}`}, "exactly once"},
+		{"range", templating.Layout{HTML: `{{range .Brand.Name}}{{end}}{{.Content}}`}, "{{range}} is not supported"},
 		{"slot piped", templating.Layout{HTML: `{{.Content | print}}`}, "exactly once"},
 		{"parse error", templating.Layout{HTML: `{{.Content}}{{if}}`}, "html:"},
 		{"define", templating.Layout{HTML: `{{define "x"}}y{{end}}{{.Content}}`}, "not supported"},
@@ -141,5 +142,52 @@ func TestIsFullDocument(t *testing.T) {
 		``:                                                  false,
 	} {
 		require.Equal(t, want, templating.IsFullDocument(body), body)
+	}
+}
+
+// CSS escapes and comments cannot hide a refused keyword from the check.
+func TestValidateLayout_RefusesObfuscatedCSS(t *testing.T) {
+	cases := []struct {
+		name string
+		html string
+	}{
+		{"hex escaped import", `<style>@\69mport url(https://evil/x.css);</style>{{.Content}}`},
+		{"hex escape with trailing space", `<style>@\69 mport url(https://evil/x.css);</style>{{.Content}}`},
+		{"six digit hex escape", `<style>@\000069mport url(https://evil/x.css);</style>{{.Content}}`},
+		{"uppercase hex escape", `<style>@\49MPORT url(https://evil/x.css);</style>{{.Content}}`},
+		{"escaped letter import", `<style>@\import url(https://evil/x.css);</style>{{.Content}}`},
+		{"commented import", `<style>@im/**/port url(https://evil/x.css);</style>{{.Content}}`},
+		{"escaped expression", `<p style="width:expr\65ssion(alert(1))">x</p>{{.Content}}`},
+		{"commented expression", `<p style="width:exp/* x */ression(alert(1))">x</p>{{.Content}}`},
+		{"spaced expression", `<p style="width:expression (alert(1))">x</p>{{.Content}}`},
+		{"escaped javascript url", `<style>.a{background:url(javascr\69pt:alert(1))}</style>{{.Content}}`},
+		{"escaped javascript url in style attribute", `<p style="background:url(java\73 cript:alert(1))">x</p>{{.Content}}`},
+		{"line continuation", "<style>@imp\\\nort url(https://evil/x.css);</style>{{.Content}}"},
+		{"spaced behaviour", `<p style="behavior : url(x.htc)">x</p>{{.Content}}`}, //nolint:misspell // CSS property name
+		{"unterminated comment hides nothing", `<style>@\69mport url(x.css); /* open</style>{{.Content}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := templating.ValidateLayout(templating.Layout{HTML: tc.html})
+			require.ErrorContains(t, err, "is not allowed in CSS")
+		})
+	}
+}
+
+// CSS that only looks like a refused keyword once escaped is still allowed.
+func TestValidateLayout_AllowsOrdinaryEscapedCSS(t *testing.T) {
+	l := templating.Layout{HTML: `<style>.a::before{content:"\2014 \00A0"} /* note */ .b{font-family:"Open Sans"}</style>{{.Content}}`}
+	require.NoError(t, templating.ValidateLayout(l))
+}
+
+// Raw-text elements are parsed differently by browsers, sanitisers and email clients.
+func TestValidateLayout_RefusesRawTextElements(t *testing.T) {
+	for _, element := range []string{"noembed", "noframes", "xmp", "plaintext"} {
+		t.Run(element, func(t *testing.T) {
+			err := templating.ValidateLayout(templating.Layout{
+				HTML: `<` + element + `><img src=x onerror=alert(1)></` + element + `>{{.Content}}`,
+			})
+			require.ErrorContains(t, err, "<"+element+"> elements are not allowed")
+		})
 	}
 }

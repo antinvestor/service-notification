@@ -335,15 +335,21 @@ const (
 // or a doctype) is sent as is, text part included: wrapping it would nest documents,
 // and extracting its body would drop its own head styles and branding. Such templates are logged once per process so
 // they can be moved to content-only bodies. A template whose extra has layout:
-// "none" is never wrapped. SMS, WhatsApp and other bodies are not changed.
+// "none" is never wrapped.
+//
+// Only email notifications are wrapped, and only they resolve a layout: an SMS,
+// WhatsApp or other notification is sent exactly as rendered even when its template
+// also has an html body, and does not depend on the layout store or the tenancy
+// service. EMAIL_LAYOUT_DEFAULT_ENABLED=false turns off only the platform's
+// built-in layout; a layout saved by the partition or an ancestor still applies,
+// so email layouts are resolved either way.
 func (event *NotificationOutQueue) applyLayout(ctx context.Context, logger *util.LogEntry, n *models.Notification,
 	tmpl *models.Template, templateMap map[string]string) error {
-	if event.layouts == nil || layoutOptedOut(tmpl) {
+	if event.layouts == nil || n.NotificationType != models.RouteTypeEmailForm || layoutOptedOut(tmpl) {
 		return nil
 	}
 	htmlBody, hasHTML := templateMap[models.MessageBodyHTMLKey]
 	textBody, hasText := templateMap[models.MessageBodyTextKey]
-	hasText = hasText && n.NotificationType == models.RouteTypeEmailForm
 	if hasHTML && templating.IsFullDocument(htmlBody) {
 		if _, logged := event.fullDocuments.LoadOrStore(tmpl.GetID(), struct{}{}); !logged {
 			logger.WithFields(map[string]any{"template_id": tmpl.GetID(), "template_name": tmpl.Name}).

@@ -321,6 +321,9 @@ func (lb *layoutBusiness) Preview(ctx context.Context, req *LayoutPreviewRequest
 	if payload == nil {
 		payload = map[string]any{"name": "Jane"}
 	}
+	// Samples render through templating.Render, under the same output caps and step
+	// budget as a send, and the layout through WrapHTML and WrapText, under the
+	// layout caps: a viewer cannot make a preview render without bound.
 	render := func(kind, tmpl string) (string, error) {
 		out, err := templating.Render(kind, tmpl, payload)
 		if err != nil {

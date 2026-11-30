@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	tenancyv1 "buf.build/gen/go/antinvestor/tenancy/protocolbuffers/go/tenancy/v1"
@@ -19,7 +20,9 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/antinvestor/service-notification/pkg/templating"
 	"github.com/pitabwire/frame/v3/cache"
+	"github.com/pitabwire/frame/v3/telemetry"
 	"github.com/pitabwire/util"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Where a resolved layout came from.
@@ -42,14 +45,24 @@ const (
 	DefaultCacheTTL = 2 * time.Minute
 	// chainTTL bounds how long a partition's ancestor chain is reused.
 	chainTTL = 10 * time.Minute
-	// maxAncestors stops the walk up the partition tree.
+	// maxAncestors bounds the chain. The tenancy service returns at most a few
+	// ancestors per call, so a deeper chain takes a further call from its top.
 	maxAncestors = 16
 )
 
-// PartitionGetter reads partitions from the tenancy service.
+// PartitionGetter reads partition ancestry from the tenancy service.
 type PartitionGetter interface {
-	GetPartition(ctx context.Context, req *tenancyv1.GetPartitionRequest) (*tenancyv1.GetPartitionResponse, error)
+	GetPartitionParents(ctx context.Context, req *tenancyv1.GetPartitionParentsRequest) (
+		*tenancyv1.GetPartitionParentsResponse, error)
 }
+
+// chainEndsTotal counts ancestor chains cut short because the tenancy service did
+// not return (or let this service see) an ancestor, by reason. A cut chain makes
+// a partition fall back past a layout it should have inherited.
+var chainEndsTotal = telemetry.NewBusinessMetrics("service-notification").Counter(
+	"email_layout_chain_truncated_total",
+	"Email layout ancestor chains ended early because an ancestor was missing or not visible",
+)
 
 // Resolved is the layout a partition's emails are sent in.
 type Resolved struct {
@@ -234,45 +247,91 @@ func (r *Resolver) chain(ctx context.Context, tenantID, partitionID string) ([]s
 		}
 	}
 
-	chain := []string{partitionID}
-	if r.partitions == nil {
-		return chain, nil
-	}
-	seen := map[string]struct{}{partitionID: {}}
-	current, err := r.partition(ctx, partitionID)
+	chain, err := r.walk(ctx, tenantID, partitionID)
 	if err != nil {
 		return nil, err
 	}
-	for range maxAncestors {
-		parentID := current.GetParentId()
-		if _, loop := seen[parentID]; parentID == "" || loop {
-			break
-		}
-		parent, parentErr := r.partition(ctx, parentID)
-		if connect.CodeOf(parentErr) == connect.CodeNotFound || connect.CodeOf(parentErr) == connect.CodePermissionDenied {
-			break // an ancestor that is gone or not ours ends the chain; retrying would not help
-		}
-		if parentErr != nil {
-			return nil, parentErr
-		}
-		if parent.GetTenantId() != tenantID {
-			break // the tenant's root partition: its parent belongs to another tenant
-		}
-		chain = append(chain, parentID)
-		seen[parentID] = struct{}{}
-		current = parent
-	}
-
 	if raw, err := json.Marshal(chain); err == nil {
 		_ = r.cache.Set(ctx, key, raw, chainTTL)
 	}
 	return chain, nil
 }
 
-func (r *Resolver) partition(ctx context.Context, id string) (*tenancyv1.PartitionObject, error) {
-	resp, err := r.partitions.GetPartition(ctx, &tenancyv1.GetPartitionRequest{Id: id})
-	if err != nil {
-		return nil, fmt.Errorf("email layout: get partition %s: %w", id, err)
+// walk asks the tenancy service for the partition's ancestors (one call per few
+// levels) and keeps those of the same tenant, nearest first, up to the first that
+// belongs to another tenant (the tenant root's parent is the platform root).
+//
+// A partition that is gone (NotFound) or that this service may not read
+// (PermissionDenied) ends the chain: retrying would not help, and failing would
+// fail every send. The tenancy service also leaves out ancestors the caller may
+// not see; a gap in the returned chain ends it at the gap (a gap right above the
+// partition itself cannot be told apart from a shorter chain). Both are logged and
+// counted (email_layout_chain_truncated_total), since the partition then falls
+// back past a layout it may have inherited.
+func (r *Resolver) walk(ctx context.Context, tenantID, partitionID string) ([]string, error) {
+	chain := []string{partitionID}
+	if r.partitions == nil {
+		return chain, nil
 	}
-	return resp.GetData(), nil
+	seen := map[string]struct{}{partitionID: {}}
+	from := partitionID
+	// expected is the id the next ancestor must have: the parent of the last one
+	// kept. The partition's own parent is not known, so the first is not checked.
+	expected := ""
+	for len(chain) <= maxAncestors {
+		parents, err := r.parents(ctx, from)
+		if code := connect.CodeOf(err); code == connect.CodeNotFound || code == connect.CodePermissionDenied {
+			r.chainEnded(ctx, tenantID, partitionID, from, code.String(), err)
+			return chain, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(parents) == 0 {
+			return chain, nil
+		}
+		for i, parent := range parents {
+			id := parent.GetId()
+			if expected != "" && id != expected {
+				r.chainEnded(ctx, tenantID, partitionID, chain[len(chain)-1], "ancestor_not_returned", nil)
+				return chain, nil
+			}
+			if _, loop := seen[id]; loop || id == "" || parent.GetTenantId() != tenantID || len(chain) > maxAncestors {
+				return chain, nil
+			}
+			chain = append(chain, id)
+			seen[id] = struct{}{}
+			expected = parent.GetParentId()
+			if expected == "" {
+				return chain, nil // the top of the tree
+			}
+			if i == len(parents)-1 {
+				from = id // more above what this call returned
+			}
+		}
+	}
+	return chain, nil
+}
+
+func (r *Resolver) chainEnded(ctx context.Context, tenantID, partitionID, at, reason string, err error) {
+	chainEndsTotal.Add(ctx, 1, attribute.String("reason", reason))
+	log := util.Log(ctx).WithFields(map[string]any{
+		"tenant_id": tenantID, "partition_id": partitionID, "chain_ends_at": at, "reason": reason,
+	})
+	if err != nil {
+		log = log.WithError(err)
+	}
+	log.Warn("email layout ancestor chain ended early; the partition may not inherit an ancestor's layout")
+}
+
+// parents returns the partition's ancestors, nearest first.
+func (r *Resolver) parents(ctx context.Context, id string) ([]*tenancyv1.PartitionObject, error) {
+	resp, err := r.partitions.GetPartitionParents(ctx, &tenancyv1.GetPartitionParentsRequest{Id: id})
+	if err != nil {
+		return nil, fmt.Errorf("email layout: get parents of partition %s: %w", id, err)
+	}
+	// The tenancy service lists them from the top of the tree down.
+	list := slices.Clone(resp.GetData())
+	slices.Reverse(list)
+	return list, nil
 }

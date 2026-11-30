@@ -40,10 +40,20 @@ For a notification sent in partition P:
 1. P's own layout;
 2. else the nearest ancestor partition's layout, up to the tenant's root
    partition (never a partition of another tenant);
-3. else the platform layout (`EMAIL_LAYOUT_DEFAULT_ENABLED=false` turns it off,
-   and html bodies are then sent exactly as rendered).
+3. else the platform layout. `EMAIL_LAYOUT_DEFAULT_ENABLED=false` turns off
+   this last step only: html bodies of partitions with no layout in their chain
+   are then sent exactly as rendered, while a layout saved by the partition or
+   an ancestor still applies.
 
 Deleting P's layout falls back the same way.
+
+The ancestors come from the tenancy service (`GetPartitionParents`, one call
+for most trees; a tree deeper than one call returns takes a few) and are cached
+for 10 minutes. A partition the tenancy service no longer has, or will not show
+this service, ends the chain there; so does an ancestor it leaves out of the
+list (a gap). Such a chain end is logged and counted in
+`email_layout_chain_truncated_total` (by `reason`), because the partition then
+falls back past a layout it may have meant to inherit.
 
 What is wrapped:
 
@@ -53,8 +63,10 @@ What is wrapped:
   `<body>`) is sent unchanged, text part included, and logged once per process,
   so existing full-document templates keep sending exactly as before;
 - a template whose `extra` has `"layout": "none"` is never wrapped;
-- the layout's `text_header` / `text_footer` go around the `text` body of email
-  notifications only; SMS, WhatsApp and other bodies are never changed;
+- only email notifications are wrapped, and only they look a layout up: the
+  layout's `text_header` / `text_footer` go around the `text` body of email
+  notifications only; SMS, WhatsApp and other notifications are sent as
+  rendered, even when their template also has an `html` body;
 - pre-rendered messages (`Notification.data`, no template) are not wrapped.
 
 Resolved layouts are cached per partition (`EMAIL_LAYOUT_CACHE_TTL`, default
@@ -67,24 +79,46 @@ A layout is an [html/template](https://pkg.go.dev/html/template) with:
 
 | Variable | Value |
 |----------|-------|
-| `{{.Content}}` | the rendered body; required exactly once, at the top level (not inside `if`/`range`/`with`) |
+| `{{.Content}}` | the rendered body; required exactly once, at the top level (not inside `if`/`with`) |
 | `{{.Brand.Name}}`, `{{.Brand.LogoURL}}`, `{{.Brand.PrimaryColor}}`, `{{.Brand.FooterAddress}}`, `{{.Brand.UnsubscribeURL}}`, `{{.Brand.HelpURL}}` | the brand variables saved with the layout |
-| `{{.Subject}}` | the rendered subject |
+| `{{.Subject}}` | the rendered subject; use it only as text (element content such as `<title>{{.Subject}}</title>`), see below |
 | `{{.Year}}` | the current year |
 
 Rules, checked on save (every problem is reported in `problems`):
 
 - it must parse and render; unknown variables are errors;
+- no `{{range}}`, `{{template}}`, `{{define}}` or `{{block}}`: a layout has no
+  lists to loop over and nothing else to call;
 - no `<script>`, `<iframe>`, `<frame>`, `<form>` or form controls, `<object>`,
-  `<embed>`, `<applet>`, `<base>`, `<link>`, `<noscript>`, `<svg>` or `<math>`, no `on*` event
+  `<embed>`, `<applet>`, `<base>`, `<link>`, `<noscript>`, `<noembed>`,
+  `<noframes>`, `<xmp>`, `<plaintext>`, `<svg>` or `<math>`, no `on*` event
   handlers, no `javascript:`/`vbscript:`/`data:` URLs (a base64 PNG/GIF/JPEG/WebP
-  `<img src>` is allowed), no `expression()`, `@import` or `behavior` in CSS, no
-  `<meta http-equiv="refresh">`;
+  `<img src>` is allowed), no `expression()`, `@import`, `behavior`,
+  `-moz-binding` or script URLs in CSS (checked after CSS escapes such as
+  `\69` are decoded and comments and whitespace removed, so `@\69mport` is
+  refused too), no `<meta http-equiv="refresh">`;
 - inline `style` attributes and `<style>` blocks are allowed;
 - at most 64 KiB (Gmail clips messages over ~100 KiB); text header and footer
   at most 2 KiB each;
+- rendered, the layout's own html (without the body) is at most 256 KiB and a
+  text header or footer at most 4 KiB; a render that goes past that is stopped
+  and refused, on save, on preview and on send;
 - brand: `primary_color` is `#rgb` or `#rrggbb`; `logo_url` is an absolute https
   URL; `unsubscribe_url` and `help_url` are absolute http(s) or mailto URLs.
+
+HTML comments are removed when a layout renders (html/template drops every
+comment in the template text). That includes Outlook conditional comments such
+as `<!--[if mso]> ... <![endif]-->`, so MSO-only markup cannot be put in a
+layout; write the layout so that it renders in Outlook without them (tables
+with explicit widths, as in the example below).
+
+`{{.Subject}}` is the rendered subject, which comes from the template and its
+payload. Use it only in a text position, such as `<title>` or the text of an
+element. html/template escapes it for any position, but in an attribute, URL,
+`<style>` or script position it may be refused (`ZgotmplZ`) or produce markup the
+check refuses, and that is known only at send time, for that subject. A layout
+that fails to render when a message is sent is not used for that message: the
+body is sent without the layout (unwrapped) and the failure is logged.
 
 ### Example layout
 
@@ -137,6 +171,12 @@ service roles); reads and previews need `layout_manage` or `template_view`.
 | `GET /layout/versions?limit=50` | | `{versions: [{version, action, source_version, author, created_at, html, ...}]}`, newest first |
 | `POST /layout/rollback` | `{version}` | stores a copy of that version as the next version |
 | `DELETE /layout` | | records a delete; the partition falls back to its parent's layout or the platform layout; returns the layout now in force |
+
+Previews are bounded like sends (the same limits apply to every template body
+and subject rendered when a notification is sent): a rendered `html` or `text` sample is at most
+1 MiB, a subject at most 4 KiB, and a render stops after 100,000 loop
+iterations and template calls; printf widths and precisions above 1000 are
+refused. A sample past a limit is refused with 400.
 
 Errors are `{code, message, problems?}` with HTTP 400 (invalid, with one
 `{field, message}` per problem), 403, 404, 409 (a concurrent change took the
