@@ -53,7 +53,8 @@ for 10 minutes. A partition the tenancy service no longer has, or will not show
 this service, ends the chain there; so does an ancestor it leaves out of the
 list (a gap). Such a chain end is logged and counted in
 `email_layout_chain_truncated_total` (by `reason`), because the partition then
-falls back past a layout it may have meant to inherit.
+falls back past a layout it may have meant to inherit. An ancestor in the
+`DELETED` state ends the chain the same way.
 
 What is wrapped:
 
@@ -175,8 +176,10 @@ service roles); reads and previews need `layout_manage` or `template_view`.
 Previews are bounded like sends (the same limits apply to every template body
 and subject rendered when a notification is sent): a rendered `html` or `text` sample is at most
 1 MiB, a subject at most 4 KiB, and a render stops after 100,000 loop
-iterations and template calls; printf widths and precisions above 1000 are
-refused. A sample past a limit is refused with 400.
+iterations and template calls, after its template functions have been passed
+or have returned 32 MiB in all (which bounds strings built up in variables), or
+after 2 seconds; printf widths and precisions above 1000 are refused. A sample
+past a limit is refused with 400.
 
 Errors are `{code, message, problems?}` with HTTP 400 (invalid, with one
 `{field, message}` per problem), 403, 404, 409 (a concurrent change took the

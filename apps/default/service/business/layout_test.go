@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	tenancyv1 "buf.build/gen/go/antinvestor/tenancy/protocolbuffers/go/tenancy/v1"
 	"connectrpc.com/connect/v2"
 	"github.com/antinvestor/service-notification/apps/default/service/business"
@@ -575,5 +576,21 @@ func (s *LayoutSuite) TestHiddenAncestorEndsTheChain() {
 		require.NoError(t, err)
 		require.Equal(t, "Root", r.Layout.Brand.Name)
 		require.Equal(t, layouts.SourcePartition, r.Source)
+	})
+}
+
+// An ancestor in the DELETED state ends the chain like a missing one.
+func (s *LayoutSuite) TestDeletedAncestorEndsTheChain() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		e := s.env(t, dep, true)
+		_, err := e.layouts.Save(userIn(e.ctx, layoutRoot), brandLayout("Root"))
+		require.NoError(t, err)
+		e.tree.mu.Lock()
+		e.tree.tree[layoutChild.PartitionID].State = commonv1.STATE_DELETED
+		e.tree.mu.Unlock()
+
+		r, err := e.resolver.Resolve(e.ctx, layoutGrandchild.TenantID, layoutGrandchild.PartitionID)
+		require.NoError(t, err)
+		require.Equal(t, layouts.SourceDefault, r.Source)
 	})
 }

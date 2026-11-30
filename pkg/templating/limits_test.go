@@ -31,11 +31,33 @@ func doublingTemplates(n int) string {
 	return b.String()
 }
 
+// doublingVariables is the second review's repro: a ~128 KB string built by
+// doubling a variable, then copied into variables in a loop. It writes nothing,
+// so only the work budget stops it.
+func doublingVariables(iterations, copies int) string {
+	var b strings.Builder
+	b.WriteString(`{{$s := printf "%1000s" ""}}`)
+	for range 7 {
+		b.WriteString(`{{$s = printf "%s%s" $s $s}}`)
+	}
+	fmt.Fprintf(&b, `{{range %d}}`, iterations)
+	for range copies {
+		b.WriteString(`{{$t := printf "%s%s" $s $s}}`)
+	}
+	b.WriteString(`{{end}}`)
+	return b.String()
+}
+
 func TestRender_LimitsStopRunawayTemplates(t *testing.T) {
 	list := make([]any, 100)
 	for i := range list {
 		list[i] = i
 	}
+	bigList := make([]any, 200_000)
+	for i := range bigList {
+		bigList[i] = i
+	}
+	big := strings.Repeat("x", 200_000)
 	cases := []struct {
 		name    string
 		kind    string
@@ -54,6 +76,17 @@ func TestRender_LimitsStopRunawayTemplates(t *testing.T) {
 		{"long subject", templating.SubjectKind, `{{range 100}}{{printf "%100s" "x"}}{{end}}`, nil, templating.ErrOutputTooLarge},
 		{"printf width", "text", `{{printf "%999999999d" 1}}`, nil, templating.ErrFormatTooWide},
 		{"printf star width", "text", `{{printf "%*d" 999999999 1}}`, nil, templating.ErrFormatTooWide},
+		{"variables built in a loop (text)", "text", doublingVariables(4000, 200), nil, templating.ErrTooMuchWork},
+		{"variables built in a loop (html)", templating.HTMLBodyType, doublingVariables(4000, 200), nil, templating.ErrTooMuchWork},
+		{"smaller loop of variables", "text", doublingVariables(2000, 50), nil, templating.ErrTooMuchWork},
+		{"js expansion in a loop", "text", `{{range 2000}}{{$t := js $.x}}{{end}}`,
+			map[string]any{"x": strings.Repeat("<", 40_000)}, templating.ErrTooMuchWork},
+		{"printf %v of a large payload list", "text", `{{range 1000}}{{$t := printf "%v" $.list}}{{end}}`,
+			map[string]any{"list": bigList}, templating.ErrTooMuchWork},
+		{"eq on large strings", templating.HTMLBodyType, `{{range 100000}}{{if eq $.a $.b}}{{end}}{{end}}`,
+			map[string]any{"a": big, "b": big}, templating.ErrTooMuchWork},
+		{"piped large strings", "text", `{{range 100000}}{{$t := $.a | len}}{{end}}`,
+			map[string]any{"a": big}, templating.ErrTooMuchWork},
 		{"nested escaping", "text", `{{html (html (html (html .x)))}}`,
 			map[string]any{"x": strings.Repeat("&", 100_000)}, templating.ErrFunctionInputTooLarge},
 	}
@@ -100,6 +133,7 @@ func TestRender_LimitsKeepOrdinaryTemplatesWorking(t *testing.T) {
 
 func TestCheckHTML_RefusesRunawayTemplates(t *testing.T) {
 	for _, body := range []string{
+		doublingVariables(4000, 200),
 		`{{range 5000000}}<p>x</p>{{end}}`,
 		`{{range 2000000000}}{{end}}`,
 		`{{range 50000}}{{printf "%1000s" "x"}}{{end}}`,
@@ -136,6 +170,7 @@ func TestValidateLayout_OutputBombIsCutOff(t *testing.T) {
 		{"text header", templating.Layout{HTML: minimalLayout, TextHeader: strings.Repeat(`{{printf "%1000s" "x"}}`, 50)}, "text_header"},
 		{"text footer range", templating.Layout{HTML: minimalLayout, TextFooter: `{{range 5000000}}x{{end}}`}, "text_footer"},
 		{"text footer template", templating.Layout{HTML: minimalLayout, TextFooter: `{{template "layout_text"}}`}, "text_footer"},
+		{"variables built in the html", templating.Layout{HTML: doublingLayout() + "{{.Content}}"}, "html"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -163,4 +198,40 @@ func TestRender_GuardsSurviveContextCopies(t *testing.T) {
 
 	_, err = templating.Render(templating.HTMLBodyType, body, map[string]any{"items": make([]any, templating.MaxTemplateSteps)})
 	require.ErrorIs(t, err, templating.ErrTooManySteps)
+}
+
+// doublingLayout builds a large string into variables without a loop, within
+// the layout source limit.
+func doublingLayout() string {
+	var b strings.Builder
+	b.WriteString(`{{$s := printf "%1000s" .Brand.Name}}`)
+	for range 7 {
+		b.WriteString(`{{$s = printf "%s%s" $s $s}}`)
+	}
+	for b.Len() < templating.MaxLayoutHTMLBytes-200 {
+		b.WriteString(`{{$t := printf "%s%s" $s $s}}`)
+	}
+	return b.String()
+}
+
+func TestRender_BudgetIsPerRender(t *testing.T) {
+	// Each render starts with a full budget: many renders that each use part of it
+	// all succeed, concurrently too.
+	body := `{{range .items}}{{$t := printf "%s" $.x}}{{end}}done`
+	payload := map[string]any{"items": make([]any, 50), "x": strings.Repeat("y", 100_000)}
+	done := make(chan error, 8)
+	for range 8 {
+		go func() {
+			var err error
+			for range 10 {
+				if _, err = templating.Render("text", body, payload); err != nil {
+					break
+				}
+			}
+			done <- err
+		}()
+	}
+	for range 8 {
+		require.NoError(t, <-done)
+	}
 }

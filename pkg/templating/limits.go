@@ -8,20 +8,25 @@ import (
 	"reflect"
 	"text/template"
 	"text/template/parse"
+	"time"
 )
 
-// Render limits. A template's source size does not bound what it renders: a
-// loop ({{range N}}, nested ranges over payload lists), templates that call each
-// other, or functions such as printf with a large width can produce gigabytes
-// from a few bytes. Every render here is bounded three ways:
+// Render limits. A template's source size does not bound what it renders or
+// how long it runs: a loop ({{range N}}, nested ranges over payload lists),
+// templates that call each other, or functions such as printf that build large
+// strings into variables can do unbounded work from a few bytes, without
+// writing anything. Every render here has its own budget:
 //
-//   - output goes through a writer that stops execution once the cap for that
-//     kind of output is reached;
-//   - every range element and every {{template}} call costs one step from a
-//     per-render budget, so a loop that writes nothing still stops;
-//   - printf, print, println, html, js and urlquery refuse oversized input and
-//     printf refuses large widths and precisions, so a single call cannot
-//     allocate far more than it is given.
+//   - output goes through a writer that stops execution at the cap for that kind
+//     of output;
+//   - every iteration of a range and every {{template}} call costs a step
+//     (a guard runs at the start of each range body);
+//   - every function call charges the size of its arguments, and printf, print,
+//     println, html, js and urlquery charge the size of what they return, to a
+//     work budget in bytes; they also refuse oversized string input, and printf
+//     refuses large widths and precisions, so one call cannot allocate far more
+//     than it is given;
+//   - every step and every charge checks a wall-clock deadline.
 const (
 	// MaxRenderedBodyBytes bounds a rendered template body of any type.
 	MaxRenderedBodyBytes = 1 << 20
@@ -31,19 +36,28 @@ const (
 	MaxLayoutRenderedBytes = 256 << 10
 	// MaxLayoutTextRenderedBytes bounds a rendered text header or footer.
 	MaxLayoutTextRenderedBytes = 4 << 10
-	// MaxTemplateSteps bounds the range elements and template calls of one render.
+	// MaxTemplateSteps bounds the range iterations and template calls of one render.
 	MaxTemplateSteps = 100_000
+	// MaxRenderWorkBytes bounds the bytes one render passes to and gets back from
+	// template functions.
+	MaxRenderWorkBytes = 32 << 20
+	// MaxRenderDuration bounds how long one render runs.
+	MaxRenderDuration = 2 * time.Second
 	// SubjectKind is the template kind of a subject; it renders as text.
 	SubjectKind = "subject"
 
 	// maxFuncInputBytes bounds the string input of one call to a formatting or
 	// escaping function; its output is at most a small multiple of its input.
 	maxFuncInputBytes = 256 << 10
+	// collectionElementBytes is what each element of a list or map passed to a
+	// function is charged, an estimate of its formatted size.
+	collectionElementBytes = 16
 	// maxFormatWidth bounds a printf width or precision.
 	maxFormatWidth = 1000
 
-	rangeGuardFunc    = "_render_range_guard"
+	stepGuardFunc     = "_render_step"
 	templateGuardFunc = "_render_template_guard"
+	chargeFunc        = "_render_charge"
 )
 
 var (
@@ -51,11 +65,26 @@ var (
 	ErrOutputTooLarge = errors.New("rendered output is too large")
 	// ErrTooManySteps is returned when a render exceeds MaxTemplateSteps.
 	ErrTooManySteps = errors.New("template runs too many loop iterations or template calls")
+	// ErrTooMuchWork is returned when a render exceeds MaxRenderWorkBytes.
+	ErrTooMuchWork = errors.New("template functions process too much data")
+	// ErrRenderTooSlow is returned when a render runs past MaxRenderDuration.
+	ErrRenderTooSlow = errors.New("template takes too long to render")
 	// ErrFunctionInputTooLarge is returned when a function is given oversized input.
 	ErrFunctionInputTooLarge = errors.New("function input is too large")
 	// ErrFormatTooWide is returned for a printf width or precision above the limit.
 	ErrFormatTooWide = errors.New("printf width or precision is too large")
 )
+
+// isLimitError reports whether err is a render stopped by one of the limits.
+func isLimitError(err error) bool {
+	for _, limit := range []error{ErrOutputTooLarge, ErrTooManySteps, ErrTooMuchWork, ErrRenderTooSlow,
+		ErrFunctionInputTooLarge, ErrFormatTooWide} {
+		if errors.Is(err, limit) {
+			return true
+		}
+	}
+	return false
+}
 
 // outputCap returns the output cap for a template kind.
 func outputCap(kind string) int {
@@ -85,55 +114,48 @@ func (c *cappedWriter) Write(p []byte) (int, error) {
 	return c.w.Write(p)
 }
 
-// stepBudget counts the range elements and template calls of one render.
-type stepBudget struct {
-	left int
+// renderBudget is what one render may still spend. It is used by one goroutine
+// (the one executing the template).
+type renderBudget struct {
+	steps    int
+	work     int
+	deadline time.Time
 }
 
-func (b *stepBudget) spend(n int) error {
-	b.left -= n
-	if b.left < 0 {
-		return fmt.Errorf("%w: the limit is %d", ErrTooManySteps, MaxTemplateSteps)
+func newRenderBudget() *renderBudget {
+	return &renderBudget{steps: MaxTemplateSteps, work: MaxRenderWorkBytes, deadline: time.Now().Add(MaxRenderDuration)}
+}
+
+func (b *renderBudget) checkTime() error {
+	if time.Now().After(b.deadline) {
+		return fmt.Errorf("%w: the limit is %s", ErrRenderTooSlow, MaxRenderDuration)
 	}
 	return nil
 }
 
-// rangeGuard is appended to every range pipeline. It charges the number of
-// elements the range will visit and passes the value through unchanged.
-func (b *stepBudget) rangeGuard(v reflect.Value) (reflect.Value, error) {
-	inner := v
-	for inner.IsValid() && (inner.Kind() == reflect.Pointer || inner.Kind() == reflect.Interface) {
-		if inner.IsNil() {
-			return v, nil
-		}
-		inner = inner.Elem()
+func (b *renderBudget) step() error {
+	b.steps--
+	if b.steps < 0 {
+		return fmt.Errorf("%w: the limit is %d", ErrTooManySteps, MaxTemplateSteps)
 	}
-	if !inner.IsValid() {
-		return v, nil
-	}
-	n := 0
-	switch inner.Kind() {
-	case reflect.Slice, reflect.Array, reflect.Map, reflect.String:
-		n = inner.Len()
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		n = int(min(max(inner.Int(), 0), int64(MaxTemplateSteps)+1))
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		n = int(min(inner.Uint(), uint64(MaxTemplateSteps)+1))
-	case reflect.Func, reflect.Chan:
-		return reflect.Value{}, errors.New("ranging over functions and channels is not supported")
-	default:
-		// Anything else is refused by range itself.
-	}
-	if err := b.spend(n); err != nil {
-		return reflect.Value{}, err
-	}
-	return v, nil
+	return b.checkTime()
 }
 
-// templateGuard is appended to every {{template}} call's pipeline. It charges
-// one step and passes the call's data through unchanged.
-func (b *stepBudget) templateGuard(args ...reflect.Value) (reflect.Value, error) {
-	if err := b.spend(1); err != nil {
+func (b *renderBudget) charge(n int) error {
+	b.work -= n
+	if b.work < 0 {
+		return fmt.Errorf("%w: the limit is %d bytes", ErrTooMuchWork, MaxRenderWorkBytes)
+	}
+	return b.checkTime()
+}
+
+// stepGuard runs at the start of every range body: {{if _render_step}}{{end}}.
+func (b *renderBudget) stepGuard() (bool, error) { return false, b.step() }
+
+// templateGuard is appended to every {{template}} call's pipeline. It costs a
+// step and passes the call's data through unchanged.
+func (b *renderBudget) templateGuard(args ...reflect.Value) (reflect.Value, error) {
+	if err := b.step(); err != nil {
 		return reflect.Value{}, err
 	}
 	if len(args) == 0 {
@@ -142,43 +164,67 @@ func (b *stepBudget) templateGuard(args ...reflect.Value) (reflect.Value, error)
 	return args[len(args)-1], nil
 }
 
-// funcs returns the bounded functions for one render: the guards bound to this
-// budget and the safe replacements of the formatting and escaping built-ins.
-func (b *stepBudget) funcs() map[string]any {
-	fm := safeFuncs()
-	fm[rangeGuardFunc] = b.rangeGuard
-	fm[templateGuardFunc] = b.templateGuard
-	return fm
+// chargeValue wraps every argument of a function call and every value piped
+// into one. It charges the value's size and passes it through unchanged.
+func (b *renderBudget) chargeValue(v reflect.Value) (reflect.Value, error) {
+	return v, b.charge(valueSize(v))
 }
 
-// safeFuncs replaces the built-in functions whose output can be much larger
-// than their input.
-func safeFuncs() map[string]any {
+// valueSize is what passing v to a function costs: a string's length, an
+// estimate of a collection's formatted size, 1 for anything else.
+func valueSize(v reflect.Value) int {
+	for v.IsValid() && (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) {
+		if v.IsNil() {
+			return 1
+		}
+		v = v.Elem()
+	}
+	if !v.IsValid() {
+		return 1
+	}
+	switch v.Kind() {
+	case reflect.String:
+		return max(v.Len(), 1)
+	case reflect.Slice, reflect.Array, reflect.Map:
+		// A function may format every element; charge an estimate of that up front.
+		return max(v.Len()*collectionElementBytes, 1)
+	default:
+		return 1
+	}
+}
+
+// funcs returns the functions of one render: the guards and the bounded
+// replacements of the formatting and escaping built-ins, bound to this budget.
+func (b *renderBudget) funcs() map[string]any {
+	bounded := func(fn func(...any) string) func(...any) (string, error) {
+		return func(args ...any) (string, error) {
+			if err := checkFuncInput(args); err != nil {
+				return "", err
+			}
+			out := fn(args...)
+			return out, b.charge(len(out))
+		}
+	}
 	return map[string]any{
-		"printf":   safePrintf,
-		"print":    func(args ...any) (string, error) { return boundedCall(fmt.Sprint, args) },
-		"println":  func(args ...any) (string, error) { return boundedCall(fmt.Sprintln, args) },
-		"html":     func(args ...any) (string, error) { return boundedCall(template.HTMLEscaper, args) },
-		"js":       func(args ...any) (string, error) { return boundedCall(template.JSEscaper, args) },
-		"urlquery": func(args ...any) (string, error) { return boundedCall(template.URLQueryEscaper, args) },
+		stepGuardFunc:     b.stepGuard,
+		templateGuardFunc: b.templateGuard,
+		chargeFunc:        b.chargeValue,
+		"printf": func(format string, args ...any) (string, error) {
+			if err := checkFuncInput(append([]any{format}, args...)); err != nil {
+				return "", err
+			}
+			if err := checkFormat(format); err != nil {
+				return "", err
+			}
+			out := fmt.Sprintf(format, args...)
+			return out, b.charge(len(out))
+		},
+		"print":    bounded(fmt.Sprint),
+		"println":  bounded(fmt.Sprintln),
+		"html":     bounded(template.HTMLEscaper),
+		"js":       bounded(template.JSEscaper),
+		"urlquery": bounded(template.URLQueryEscaper),
 	}
-}
-
-func boundedCall(fn func(...any) string, args []any) (string, error) {
-	if err := checkFuncInput(args); err != nil {
-		return "", err
-	}
-	return fn(args...), nil
-}
-
-func safePrintf(format string, args ...any) (string, error) {
-	if err := checkFuncInput(append([]any{format}, args...)); err != nil {
-		return "", err
-	}
-	if err := checkFormat(format); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf(format, args...), nil
 }
 
 // checkFuncInput refuses string input larger than maxFuncInputBytes in total.
@@ -224,26 +270,103 @@ func checkFormat(format string) error {
 	return nil
 }
 
-// guardTrees adds the step guards to every range and {{template}} call of the
-// parsed trees. It must run before the first Execute (html/template escapes the
-// trees then).
+// guardTrees rewrites parsed trees so the budget applies: a step guard at the
+// start of every range body, a guard on every {{template}} call, and a charge
+// on every function argument and every value piped into a function. It must run
+// before the first Execute (html/template escapes the trees then) and after any
+// check of the trees' structure.
 func guardTrees(trees []*parse.Tree) {
 	for _, tree := range trees {
 		if tree == nil || tree.Root == nil {
 			continue
 		}
+		var pipes []*parse.PipeNode
+		var ranges []*parse.RangeNode
+		var calls []*parse.TemplateNode
 		walkTree(tree.Root, func(node parse.Node) {
 			switch n := node.(type) {
+			case *parse.PipeNode:
+				pipes = append(pipes, n)
 			case *parse.RangeNode:
-				n.Pipe.Cmds = append(n.Pipe.Cmds, guardCommand(tree, n.Pos, rangeGuardFunc))
+				ranges = append(ranges, n)
 			case *parse.TemplateNode:
-				if n.Pipe == nil {
-					n.Pipe = &parse.PipeNode{NodeType: parse.NodePipe, Pos: n.Pos}
-				}
-				n.Pipe.Cmds = append(n.Pipe.Cmds, guardCommand(tree, n.Pos, templateGuardFunc))
+				calls = append(calls, n)
 			}
 		})
+		// walkTree reaches a pipeline through its parent node; collect those too.
+		walkTree(tree.Root, func(node parse.Node) {
+			switch n := node.(type) {
+			case *parse.ActionNode:
+				pipes = append(pipes, n.Pipe)
+			case *parse.IfNode:
+				pipes = append(pipes, n.Pipe)
+			case *parse.WithNode:
+				pipes = append(pipes, n.Pipe)
+			case *parse.RangeNode:
+				pipes = append(pipes, n.Pipe)
+			case *parse.TemplateNode:
+				pipes = append(pipes, n.Pipe)
+			}
+		})
+		seen := map[*parse.PipeNode]bool{}
+		for _, p := range pipes {
+			if p == nil || seen[p] {
+				continue
+			}
+			seen[p] = true
+			chargePipe(tree, p)
+		}
+		for _, r := range ranges {
+			guard := &parse.IfNode{BranchNode: parse.BranchNode{
+				NodeType: parse.NodeIf, Pos: r.Pos, Line: r.Line,
+				Pipe: &parse.PipeNode{NodeType: parse.NodePipe, Pos: r.Pos, Line: r.Line,
+					Cmds: []*parse.CommandNode{guardCommand(tree, r.Pos, stepGuardFunc)}},
+				List: &parse.ListNode{NodeType: parse.NodeList, Pos: r.Pos},
+			}}
+			if r.List == nil {
+				r.List = &parse.ListNode{NodeType: parse.NodeList, Pos: r.Pos}
+			}
+			r.List.Nodes = append([]parse.Node{guard}, r.List.Nodes...)
+		}
+		for _, c := range calls {
+			if c.Pipe == nil {
+				c.Pipe = &parse.PipeNode{NodeType: parse.NodePipe, Pos: c.Pos, Line: c.Line}
+			}
+			c.Pipe.Cmds = append(c.Pipe.Cmds, guardCommand(tree, c.Pos, templateGuardFunc))
+		}
 	}
+}
+
+// chargePipe wraps the non-literal arguments of every function call in the
+// pipeline in a charge, and charges every value piped into a function.
+func chargePipe(tree *parse.Tree, p *parse.PipeNode) {
+	cmds := make([]*parse.CommandNode, 0, len(p.Cmds)*2)
+	for i, cmd := range p.Cmds {
+		if i > 0 {
+			// The previous command's result is the last argument of this one.
+			cmds = append(cmds, guardCommand(tree, cmd.Pos, chargeFunc))
+		}
+		if len(cmd.Args) > 1 {
+			if _, isCall := cmd.Args[0].(*parse.IdentifierNode); isCall {
+				for j, arg := range cmd.Args[1:] {
+					cmd.Args[j+1] = chargeArg(tree, arg)
+				}
+			}
+		}
+		cmds = append(cmds, cmd)
+	}
+	p.Cmds = cmds
+}
+
+func chargeArg(tree *parse.Tree, arg parse.Node) parse.Node {
+	switch arg.(type) {
+	case *parse.FieldNode, *parse.VariableNode, *parse.ChainNode, *parse.PipeNode, *parse.DotNode:
+	default:
+		return arg // literals are bounded by the template's size
+	}
+	cmd := guardCommand(tree, arg.Position(), chargeFunc)
+	cmd.Args = append(cmd.Args, arg)
+	return &parse.PipeNode{NodeType: parse.NodePipe, Pos: arg.Position(), Cmds: []*parse.CommandNode{cmd}}
 }
 
 func guardCommand(tree *parse.Tree, pos parse.Pos, fn string) *parse.CommandNode {
@@ -251,32 +374,34 @@ func guardCommand(tree *parse.Tree, pos parse.Pos, fn string) *parse.CommandNode
 	return &parse.CommandNode{NodeType: parse.NodeCommand, Pos: pos, Args: []parse.Node{ident}}
 }
 
-// parseTextBounded parses a text/template with the step guards of budget.
-func parseTextBounded(name, body string, budget *stepBudget) (*template.Template, error) {
+// treesOf returns the parse trees of a template and those it defines.
+func treesOf[T interface{ Templates() []T }](tmpl T, tree func(T) *parse.Tree) []*parse.Tree {
+	list := tmpl.Templates()
+	trees := make([]*parse.Tree, 0, len(list))
+	for _, t := range list {
+		trees = append(trees, tree(t))
+	}
+	return trees
+}
+
+// parseTextBounded parses a text/template for one render with budget and
+// guards it.
+func parseTextBounded(name, body string, budget *renderBudget) (*template.Template, error) {
 	tmpl, err := template.New(name).Funcs(budget.funcs()).Parse(body)
 	if err != nil {
 		return nil, err
 	}
-	trees := make([]*parse.Tree, 0, len(tmpl.Templates()))
-	for _, t := range tmpl.Templates() {
-		trees = append(trees, t.Tree)
-	}
-	guardTrees(trees)
+	guardTrees(treesOf(tmpl, func(t *template.Template) *parse.Tree { return t.Tree }))
 	return tmpl, nil
 }
 
-// parseHTMLBounded parses an html/template with the step guards of budget.
-func parseHTMLBounded(name, body string, budget *stepBudget) (*htmltemplate.Template, error) {
+// parseHTMLBounded parses an html/template for one render with budget and
+// guards it.
+func parseHTMLBounded(name, body string, budget *renderBudget) (*htmltemplate.Template, error) {
 	tmpl, err := htmltemplate.New(name).Funcs(budget.funcs()).Parse(body)
 	if err != nil {
 		return nil, err
 	}
-	trees := make([]*parse.Tree, 0, len(tmpl.Templates()))
-	for _, t := range tmpl.Templates() {
-		trees = append(trees, t.Tree)
-	}
-	guardTrees(trees)
+	guardTrees(treesOf(tmpl, func(t *htmltemplate.Template) *parse.Tree { return t.Tree }))
 	return tmpl, nil
 }
-
-func newStepBudget() *stepBudget { return &stepBudget{left: MaxTemplateSteps} }

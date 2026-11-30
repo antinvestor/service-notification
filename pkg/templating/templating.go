@@ -135,7 +135,7 @@ func Render(bodyType, body string, payload map[string]any) (string, error) {
 // reported, only parse and escaping errors and renders that exceed the limits
 // in limits.go.
 func CheckHTML(body string) error {
-	tmpl, err := parseHTMLBounded(HTMLBodyType, body, newStepBudget())
+	tmpl, err := parseHTMLBounded(HTMLBodyType, body, newRenderBudget())
 	if err != nil {
 		return err
 	}
@@ -147,14 +147,8 @@ func CheckHTML(body string) error {
 	return nil
 }
 
-// isLimitError reports whether err is a render stopped by a limit in limits.go.
-func isLimitError(err error) bool {
-	return errors.Is(err, ErrOutputTooLarge) || errors.Is(err, ErrTooManySteps) ||
-		errors.Is(err, ErrFunctionInputTooLarge) || errors.Is(err, ErrFormatTooWide)
-}
-
 func renderText(out io.Writer, name, body string, payload map[string]any) error {
-	tmpl, err := parseTextBounded(name, body, newStepBudget())
+	tmpl, err := parseTextBounded(name, body, newRenderBudget())
 	if err != nil {
 		return err
 	}
@@ -162,7 +156,7 @@ func renderText(out io.Writer, name, body string, payload map[string]any) error 
 }
 
 func renderHTML(out io.Writer, body string, payload map[string]any) error {
-	tmpl, err := parseHTMLBounded(HTMLBodyType, body, newStepBudget())
+	tmpl, err := parseHTMLBounded(HTMLBodyType, body, newRenderBudget())
 	if err != nil {
 		return err
 	}

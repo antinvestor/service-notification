@@ -14,6 +14,7 @@ import (
 	"slices"
 	"time"
 
+	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	tenancyv1 "buf.build/gen/go/antinvestor/tenancy/protocolbuffers/go/tenancy/v1"
 	"connectrpc.com/connect/v2"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
@@ -267,7 +268,11 @@ func (r *Resolver) chain(ctx context.Context, tenantID, partitionID string) ([]s
 // not see; a gap in the returned chain ends it at the gap (a gap right above the
 // partition itself cannot be told apart from a shorter chain). Both are logged and
 // counted (email_layout_chain_truncated_total), since the partition then falls
-// back past a layout it may have inherited.
+// back past a layout it may have inherited. So is an ancestor in the DELETED
+// state. The tenancy service's ancestor query does not leave out soft-deleted
+// rows and does not report deleted_at; it refuses to remove a partition that
+// still has children, so a removed ancestor is not expected, but the state is
+// checked all the same.
 func (r *Resolver) walk(ctx context.Context, tenantID, partitionID string) ([]string, error) {
 	chain := []string{partitionID}
 	if r.partitions == nil {
@@ -297,6 +302,10 @@ func (r *Resolver) walk(ctx context.Context, tenantID, partitionID string) ([]st
 				return chain, nil
 			}
 			if _, loop := seen[id]; loop || id == "" || parent.GetTenantId() != tenantID || len(chain) > maxAncestors {
+				return chain, nil
+			}
+			if parent.GetState() == commonv1.STATE_DELETED {
+				r.chainEnded(ctx, tenantID, partitionID, id, "ancestor_deleted", nil)
 				return chain, nil
 			}
 			chain = append(chain, id)

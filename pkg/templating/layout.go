@@ -244,7 +244,9 @@ func validateLayoutText(problems *LayoutError, field, body string, brand Brand) 
 // parseLayout parses a layout's html and checks its structure: no named
 // templates and the content slot exactly once, as a top-level {{.Content}}.
 func parseLayout(body string) (*htmltemplate.Template, error) {
-	tmpl, err := htmltemplate.New(layoutTemplateName).Funcs(safeFuncs()).Parse(body)
+	// The functions are bound to a budget per render (executeLayout); these only
+	// let the template parse.
+	tmpl, err := htmltemplate.New(layoutTemplateName).Funcs(newRenderBudget().funcs()).Parse(body)
 	if err != nil {
 		return nil, err
 	}
@@ -287,6 +289,7 @@ func parseLayout(body string) (*htmltemplate.Template, error) {
 		return nil, fmt.Errorf("must contain the content slot %s exactly once, outside {{if}} and {{with}}",
 			ContentSlot)
 	}
+	guardTrees([]*parse.Tree{tmpl.Tree})
 	return tmpl, nil
 }
 
@@ -390,8 +393,15 @@ var contentMarker = func() string {
 // executeLayout renders a parsed layout around content and checks the layout's
 // own output for unsafe markup.
 func executeLayout(tmpl *htmltemplate.Template, brand Brand, subject, content string) (string, error) {
+	// Each render gets its own copy with functions bound to its own budget; tmpl
+	// itself is never executed, so it can be cloned again.
+	run, err := tmpl.Clone()
+	if err != nil {
+		return "", err
+	}
+	run.Funcs(newRenderBudget().funcs())
 	var out bytes.Buffer
-	err := tmpl.Execute(newCappedWriter(&out, MaxLayoutRenderedBytes), layoutData{
+	err = run.Execute(newCappedWriter(&out, MaxLayoutRenderedBytes), layoutData{
 		//nolint:gosec // G203: a marker replaced by the body below; the body is the trusted render of a template.
 		Content: htmltemplate.HTML(contentMarker),
 		Brand:   brand,
@@ -597,7 +607,7 @@ func isHexDigit(c byte) bool {
 }
 
 func renderLayoutText(body string, brand Brand, subject string) (string, error) {
-	tmpl, err := template.New("layout_text").Funcs(safeFuncs()).Parse(body)
+	tmpl, err := template.New("layout_text").Funcs(newRenderBudget().funcs()).Parse(body)
 	if err != nil {
 		return "", err
 	}
@@ -607,6 +617,7 @@ func renderLayoutText(body string, brand Brand, subject string) (string, error) 
 	if err = checkLayoutTree(tmpl.Tree); err != nil {
 		return "", err
 	}
+	guardTrees([]*parse.Tree{tmpl.Tree})
 	var out bytes.Buffer
 	if err = tmpl.Execute(newCappedWriter(&out, MaxLayoutTextRenderedBytes), textData{Brand: brand, Subject: subject, Year: time.Now().UTC().Year()}); err != nil {
 		return "", err
@@ -614,8 +625,8 @@ func renderLayoutText(body string, brand Brand, subject string) (string, error) 
 	return out.String(), nil
 }
 
-// compiledLayouts caches parsed layouts by their html. html/template templates
-// are safe for concurrent Execute once escaped.
+// compiledLayouts caches parsed, checked and guarded layouts by their html. They
+// are never executed: executeLayout runs a clone.
 var compiledLayouts = struct {
 	sync.Mutex
 	m map[string]*htmltemplate.Template
