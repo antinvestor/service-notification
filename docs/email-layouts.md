@@ -76,7 +76,7 @@ Rules, checked on save (every problem is reported in `problems`):
 
 - it must parse and render; unknown variables are errors;
 - no `<script>`, `<iframe>`, `<frame>`, `<form>` or form controls, `<object>`,
-  `<embed>`, `<applet>`, `<base>`, `<link>`, `<noscript>`, no `on*` event
+  `<embed>`, `<applet>`, `<base>`, `<link>`, `<noscript>`, `<svg>` or `<math>`, no `on*` event
   handlers, no `javascript:`/`vbscript:`/`data:` URLs (a base64 PNG/GIF/JPEG/WebP
   `<img src>` is allowed), no `expression()`, `@import` or `behavior` in CSS, no
   `<meta http-equiv="refresh">`;

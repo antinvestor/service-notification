@@ -14,6 +14,7 @@ import (
 	"time"
 
 	tenancyv1 "buf.build/gen/go/antinvestor/tenancy/protocolbuffers/go/tenancy/v1"
+	"connectrpc.com/connect/v2"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/antinvestor/service-notification/pkg/templating"
@@ -148,9 +149,13 @@ func (r *Resolver) Resolve(ctx context.Context, tenantID, partitionID string) (R
 		}
 	}
 
+	cacheable := err == nil
 	resolved, err := r.resolve(ctx, tenantID, partitionID)
 	if err != nil {
 		return Resolved{}, err
+	}
+	if !cacheable {
+		return resolved, nil
 	}
 	if raw, encErr := json.Marshal(resolved); encErr == nil {
 		if setErr := r.cache.Set(ctx, key, raw, r.ttl); setErr != nil {
@@ -244,6 +249,9 @@ func (r *Resolver) chain(ctx context.Context, tenantID, partitionID string) ([]s
 			break
 		}
 		parent, parentErr := r.partition(ctx, parentID)
+		if connect.CodeOf(parentErr) == connect.CodeNotFound || connect.CodeOf(parentErr) == connect.CodePermissionDenied {
+			break // an ancestor that is gone or not ours ends the chain; retrying would not help
+		}
 		if parentErr != nil {
 			return nil, parentErr
 		}

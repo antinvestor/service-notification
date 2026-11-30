@@ -74,7 +74,11 @@ func (s *LayoutServer) read(next handlerFunc) http.HandlerFunc {
 func (s *LayoutServer) serve(next handlerFunc, anyOf ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if err := s.authorise(r.Context(), anyOf); err != nil {
-			writeJSON(w, authorizer.ToHTTPStatusCode(err), errorBody{Code: "permission_denied", Message: err.Error()})
+			status := authorizer.ToHTTPStatusCode(err)
+			if status != http.StatusForbidden {
+				util.Log(r.Context()).WithError(err).Warn("email layout permission check failed")
+			}
+			writeJSON(w, status, errorBody{Code: "permission_denied", Message: "permission denied"})
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxLayoutRequestBytes)

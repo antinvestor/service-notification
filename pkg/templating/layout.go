@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	htmltemplate "html/template"
-	"io"
 	"net/url"
 	"regexp"
 	"slices"
@@ -401,6 +400,9 @@ var (
 		"script": {}, "iframe": {}, "frame": {}, "frameset": {}, "form": {}, "input": {},
 		"button": {}, "textarea": {}, "select": {}, "object": {}, "embed": {}, "applet": {},
 		"base": {}, "link": {}, "portal": {}, "noscript": {},
+		// Foreign content parses differently (and can animate attributes into script
+		// URLs); email clients do not render it reliably anyway.
+		"svg": {}, "math": {},
 	}
 	urlAttributes = map[string]struct{}{
 		"href": {}, "src": {}, "background": {}, "action": {}, "formaction": {}, "poster": {},
@@ -412,38 +414,38 @@ var (
 	safeDataImage = regexp.MustCompile(`^data:image/(png|gif|jpeg|webp);base64,`)
 )
 
-// checkLayoutMarkup refuses scripts, frames, forms, embedded objects, event
-// handlers, script and data URLs (data images in src excepted) and active CSS.
+// checkLayoutMarkup refuses scripts, frames, forms, embedded objects, SVG and
+// MathML, event handlers, script and data URLs (data images in src excepted) and
+// active CSS. The output is parsed the way a browser parses it (a tokenizer alone
+// would read <svg><style><img onerror=...> as CSS text), and every element and
+// <style> text is checked.
 func checkLayoutMarkup(rendered string) error {
-	z := html.NewTokenizer(strings.NewReader(rendered))
-	inStyle := false
-	for {
-		tt := z.Next()
-		switch tt {
-		case html.ErrorToken:
-			if errors.Is(z.Err(), io.EOF) {
-				return nil
+	doc, err := html.Parse(strings.NewReader(rendered))
+	if err != nil {
+		return err
+	}
+	return walkDOM(doc)
+}
+
+func walkDOM(n *html.Node) error {
+	switch n.Type {
+	case html.ElementNode:
+		if err := checkElement(html.Token{Data: n.Data, Attr: n.Attr}); err != nil {
+			return err
+		}
+	case html.TextNode:
+		if n.Parent != nil && n.Parent.Type == html.ElementNode && strings.EqualFold(n.Parent.Data, "style") {
+			if err := checkCSS(n.Data); err != nil {
+				return fmt.Errorf("<style>: %w", err)
 			}
-			return z.Err()
-		case html.TextToken:
-			if inStyle {
-				if err := checkCSS(string(z.Text())); err != nil {
-					return fmt.Errorf("<style>: %w", err)
-				}
-			}
-		case html.EndTagToken:
-			name, _ := z.TagName()
-			if string(name) == "style" {
-				inStyle = false
-			}
-		case html.StartTagToken, html.SelfClosingTagToken:
-			tok := z.Token()
-			if err := checkElement(tok); err != nil {
-				return err
-			}
-			inStyle = tok.Data == "style" && tt == html.StartTagToken
 		}
 	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if err := walkDOM(c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func checkElement(tok html.Token) error {

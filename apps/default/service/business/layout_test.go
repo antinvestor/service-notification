@@ -447,3 +447,20 @@ func (s *LayoutSuite) TestPreview() {
 		requireCode(t, err, connect.CodeInvalidArgument)
 	})
 }
+
+// An ancestor the tenancy service no longer has ends the chain instead of failing
+// (and retrying) every send.
+func (s *LayoutSuite) TestMissingAncestorEndsTheChain() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		e := s.env(t, dep, true)
+		_, err := e.layouts.Save(userIn(e.ctx, layoutChild), brandLayout("Child"))
+		require.NoError(t, err)
+		e.tree.mu.Lock()
+		delete(e.tree.tree, layoutRoot.PartitionID)
+		e.tree.mu.Unlock()
+
+		r, err := e.resolver.Resolve(e.ctx, layoutGrandchild.TenantID, layoutGrandchild.PartitionID)
+		require.NoError(t, err)
+		require.Equal(t, "Child", r.Layout.Brand.Name)
+	})
+}
