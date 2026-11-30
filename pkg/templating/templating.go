@@ -8,8 +8,9 @@
 //
 // The one exception is a top-level payload key ending in "_html" (for example
 // "report_html"). Its value is HTML the caller wants rendered: it is passed
-// through a strict allowlist sanitiser (which keeps a few inline styles with
-// constrained values) and then inserted as trusted markup.
+// through a strict allowlist sanitiser (see trustedHTMLPolicy; kept identical
+// to the opportunities notify.SanitizeHTML policy) and then inserted as
+// trusted markup.
 // Nested keys are not treated this way.
 //
 // Every other body type and the subject are not HTML: they use text/template
@@ -37,14 +38,36 @@ const (
 	TrustedHTMLSuffix = "_html"
 )
 
-// trustedHTMLPolicy allows basic formatting, headings, lists, tables, links to
-// http, https and mailto only, and a small set of inline style properties whose
-// values must match the patterns below. It allows no images, no class
-// attributes, no event handlers, and drops script, style elements and the
-// document head together with their contents. Keep it identical to the
-// opportunities notify.SanitizeHTML policy.
+// trustedHTMLPolicy is the strict allowlist applied to "_html" payload values.
+//
+// It is kept identical to the opportunities copy, notify.SanitizeHTML in
+// github.com/stawi-opportunities/opportunities, pkg/notify/trusted_html.go:
+// change both together. The shared allowlist is:
+//
+//   - elements: p br hr div span h1-h6 strong b em i u small sub sup code pre
+//     blockquote ul ol li dl dt dd table thead tbody tfoot tr th td caption,
+//     and a (through its href attribute);
+//   - attributes: href on a; colspan and rowspan (integers) on td and th;
+//   - link schemes: http, https and mailto, and the URL must parse;
+//   - inline styles, each only with a value matching its pattern below:
+//     color and background-color (#rgb, #rrggbb, rgb(n,n,n)); font-weight
+//     (normal, bold, 100-900); font-size (px or em); text-align (left, right,
+//     center); margin and padding (0 or px, 1-4 values); border
+//     (Npx solid #hex); width (px or %); line-height (unitless or px).
+//
+// Everything else is removed: script and style elements with their content,
+// iframes, forms, images, event handlers, class attributes and every other
+// style property or value (url(), expression(), position, named colours).
+//
+// Opportunities sanitises a value before sending it and this service sanitises
+// it again, so it passes both. Link and content handling still differs:
+//   - relative URLs are dropped here;
+//   - absolute links get rel="noreferrer noopener" here and rel="nofollow" there;
+//   - the contents of head, title, noscript, template, iframe, object, embed,
+//     svg and math are dropped here as well.
 var trustedHTMLPolicy = newTrustedHTMLPolicy()
 
+// Inline style value patterns; identical to the opportunities copy.
 var (
 	styleColor      = regexp.MustCompile(`^(#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\))$`)
 	styleFontWeight = regexp.MustCompile(`^(normal|bold|[1-9]00)$`)
@@ -59,11 +82,10 @@ var (
 func newTrustedHTMLPolicy() *bluemonday.Policy {
 	p := bluemonday.NewPolicy()
 	p.AllowElements(
-		"p", "br", "hr", "div", "span", "blockquote", "pre", "code",
-		"b", "strong", "i", "em", "u", "s", "small", "sub", "sup", "mark",
-		"h1", "h2", "h3", "h4", "h5", "h6",
+		"p", "br", "hr", "div", "span", "h1", "h2", "h3", "h4", "h5", "h6",
+		"strong", "b", "em", "i", "u", "small", "sub", "sup", "code", "pre", "blockquote",
 		"ul", "ol", "li", "dl", "dt", "dd",
-		"table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td",
+		"table", "thead", "tbody", "tfoot", "tr", "th", "td", "caption",
 	)
 	p.AllowAttrs("colspan", "rowspan").Matching(bluemonday.Integer).OnElements("th", "td")
 	p.AllowAttrs("href").OnElements("a")

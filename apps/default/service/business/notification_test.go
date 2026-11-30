@@ -761,6 +761,87 @@ func (nts *NotificationTestSuite) Test_notificationBusiness_TemplateSave() {
 	})
 }
 
+func (nts *NotificationTestSuite) Test_notificationBusiness_TemplateSave_ValidatesHTMLBodies() {
+
+	nts.WithTestDependancies(nts.T(), func(t *testing.T, dep *definition.DependencyOption) {
+
+		_, ctx, resources := nts.CreateService(t, dep)
+
+		const brokenHTML = `<a href="{{.url}}>open</a>`
+		const goodHTML = `<p>Hi {{.name}}</p><a href="{{.url}}">open</a><div>{{.report_html}}</div>`
+
+		save := func(t *testing.T, name, lang string, payload map[string]any) (*notificationv1.Template, error) {
+			t.Helper()
+			dataStruct, err := structpb.NewStruct(payload)
+			require.NoError(t, err)
+			return resources.NotificationBusiness.TemplateSave(ctx,
+				&notificationv1.TemplateSaveRequest{Name: name, LanguageCode: lang, Data: dataStruct})
+		}
+		templateCount := func(t *testing.T, name string) int64 {
+			t.Helper()
+			count, err := resources.TemplateRepo.CountBy(ctx, map[string]any{"name": name})
+			require.NoError(t, err)
+			return count
+		}
+		body := func(t *testing.T, templateID, lang, dataType string) string {
+			t.Helper()
+			language, err := resources.LanguageRepo.GetByCode(ctx, lang)
+			require.NoError(t, err)
+			row, err := resources.TemplateDataRepo.GetByTemplateLanguageAndType(ctx, templateID, language.GetID(), dataType)
+			require.NoError(t, err)
+			return row.Detail
+		}
+
+		cases := []struct {
+			name    string
+			payload map[string]any
+			wantErr bool
+		}{
+			{name: "template.test.html.broken", payload: map[string]any{"html": brokenHTML, "text": "Hi {{.name}}"}, wantErr: true},
+			{name: "template.test.html.unparsable", payload: map[string]any{"html": `<p>{{.name</p>`}, wantErr: true},
+			{name: "template.test.html.good", payload: map[string]any{"html": goodHTML, "subject": "Hi {{.name}}"}},
+			{name: "template.test.html.textonly", payload: map[string]any{"text": brokenHTML, "email": brokenHTML, "sms": brokenHTML}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tmpl, err := save(t, tc.name, "en", tc.payload)
+				if tc.wantErr {
+					require.Error(t, err)
+					require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+					require.ErrorContains(t, err, tc.name)
+					require.ErrorContains(t, err, `language "en"`)
+					require.ErrorContains(t, err, "html body")
+					require.EqualValues(t, 0, templateCount(t, tc.name), "a rejected save stores nothing")
+					return
+				}
+				require.NoError(t, err)
+				require.EqualValues(t, 1, templateCount(t, tc.name))
+				for dataType, want := range tc.payload {
+					if dataType == "subject" {
+						continue
+					}
+					require.Equal(t, want, body(t, tmpl.GetId(), "en", dataType))
+				}
+			})
+		}
+
+		t.Run("rejected update keeps the stored body and creates no language", func(t *testing.T) {
+			const name = "template.test.html.update"
+			tmpl, err := save(t, name, "en", map[string]any{"html": goodHTML})
+			require.NoError(t, err)
+
+			_, err = save(t, name, "en", map[string]any{"html": brokenHTML})
+			require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+			require.Equal(t, goodHTML, body(t, tmpl.GetId(), "en", "html"))
+
+			_, err = save(t, name, "xq", map[string]any{"html": brokenHTML})
+			require.Equal(t, connect.CodeInvalidArgument, connect.CodeOf(err))
+			_, err = resources.LanguageRepo.GetByCode(ctx, "xq")
+			require.True(t, data.ErrorIsNoRows(err), "a rejected save must not create its language, got: %v", err)
+		})
+	})
+}
+
 func (nts *NotificationTestSuite) Test_notificationBusiness_QueueOut_UnknownTemplate() {
 
 	nts.WithTestDependancies(nts.T(), func(t *testing.T, dep *definition.DependencyOption) {
