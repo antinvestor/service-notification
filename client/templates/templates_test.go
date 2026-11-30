@@ -78,3 +78,34 @@ func TestSyncStopsAtFirstFailureAndRejectsDuplicates(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, 1, n)
 }
+
+func TestValidateChecksHTMLBodiesWithHTMLTemplate(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{name: "author markup with escaped values", body: `<p>Join <b>{{.company}}</b> <a href="{{.link}}">here</a></p>`},
+		{name: "missing variables are not errors", body: `<p>{{.absent}}</p>`},
+		{name: "parse error", body: `<p>{{.unclosed</p>`, wantErr: "html body"},
+		{name: "action ends inside an unclosed attribute", body: `<a href="{{.link}}>go</a>`, wantErr: "html body"},
+		{name: "unterminated action", body: `<p>{{.x}</p>`, wantErr: "html body"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpl := valid()
+			tmpl.Bodies[templates.ChannelHTML] = tc.body
+			err := tmpl.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	// The same unclosed attribute is fine in a non-HTML body: it is plain text there.
+	textOnly := valid()
+	textOnly.Bodies[templates.ChannelSMS] = `<a href="{{.link}}>go</a>`
+	require.NoError(t, textOnly.Validate())
+}

@@ -9,6 +9,10 @@
 //   - Name: template.<service>.<entity>.<event>, lowercase, dot separated.
 //   - Bodies: keyed by channel type as the notification service routes them
 //     ("sms", "email"); bodies are Go text/template with {{.variable}} keys.
+//     The "html" body (HTML email) is Go html/template: substituted values
+//     are contextually escaped, the template's own markup is kept as is, and
+//     unsafe URL values (javascript:) in href/src become "#ZgotmplZ". Values
+//     are plain text; do not pre-escape them or they are escaped twice.
 //   - Subject: applies to channels that carry one (email); it travels in the
 //     reserved "subject" key of the save request.
 //   - Variables: documents the payload keys the bodies use, so tests can
@@ -17,7 +21,10 @@ package templates
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	htmltemplate "html/template"
+	"io"
 	"regexp"
 	"strings"
 	"text/template"
@@ -57,6 +64,9 @@ type Template struct {
 	Extra map[string]any
 }
 
+// ChannelHTML is the HTML email body; it is rendered with html/template.
+const ChannelHTML = "html"
+
 // Saver is the slice of the notification client Sync needs.
 type Saver interface {
 	TemplateSave(ctx context.Context, req *notificationv1.TemplateSaveRequest) (*notificationv1.TemplateSaveResponse, error)
@@ -79,7 +89,7 @@ func (t Template) Validate() error {
 		if strings.TrimSpace(body) == "" {
 			return fmt.Errorf("template %s: %s body is empty", t.Name, channel)
 		}
-		if _, err := template.New(t.Name + "/" + channel).Parse(body); err != nil {
+		if err := parseBody(t.Name+"/"+channel, channel, body); err != nil {
 			return fmt.Errorf("template %s: %s body: %w", t.Name, channel, err)
 		}
 	}
@@ -87,6 +97,25 @@ func (t Template) Validate() error {
 		if _, err := template.New(t.Name + "/subject").Parse(t.Subject); err != nil {
 			return fmt.Errorf("template %s: subject: %w", t.Name, err)
 		}
+	}
+	return nil
+}
+
+// parseBody parses a body with the engine the notification service renders it
+// with. HTML bodies are also escaped once so contextual errors (an action in
+// an unquoted or ambiguous position) are reported at registration, not send.
+func parseBody(name, channel, body string) error {
+	if channel != ChannelHTML {
+		_, err := template.New(name).Parse(body)
+		return err
+	}
+	tmpl, err := htmltemplate.New(name).Parse(body)
+	if err != nil {
+		return err
+	}
+	var escErr *htmltemplate.Error
+	if err = tmpl.Execute(io.Discard, map[string]any{}); errors.As(err, &escErr) {
+		return err
 	}
 	return nil
 }

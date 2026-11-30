@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	htmltemplate "html/template"
 	"text/template"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
@@ -260,17 +261,34 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 }
 
 // renderTemplate executes one template body against the notification payload.
+//
+// The "html" body is rendered with html/template, so every substituted payload
+// value is contextually escaped (element text, attributes, URLs, JS, CSS) while
+// the template author's own markup renders unchanged. Payload values are plain
+// text: a caller that pre-escapes a value gets it escaped twice. Unsafe URL
+// values in URL attributes (e.g. javascript:) are replaced with "#ZgotmplZ".
+// Every other body and the subject are not HTML and use text/template.
 func renderTemplate(name, body string, payload data.JSONMap) (string, error) {
-	tmpl, err := template.New(name).Parse(body)
-	if err != nil {
-		return "", fmt.Errorf("template %s: %w", name, err)
-	}
-
 	var out bytes.Buffer
-	if err = tmpl.Execute(&out, map[string]any(payload)); err != nil {
+	if err := executeTemplate(&out, name, body, map[string]any(payload)); err != nil {
 		return "", fmt.Errorf("template %s: %w", name, err)
 	}
 	return out.String(), nil
+}
+
+func executeTemplate(out *bytes.Buffer, name, body string, payload map[string]any) error {
+	if name == models.MessageBodyHTMLKey {
+		tmpl, err := htmltemplate.New(name).Parse(body)
+		if err != nil {
+			return err
+		}
+		return tmpl.Execute(out, payload)
+	}
+	tmpl, err := template.New(name).Parse(body)
+	if err != nil {
+		return err
+	}
+	return tmpl.Execute(out, payload)
 }
 
 func (event *NotificationOutQueue) extendWithSupportContacts(ctx context.Context, n *models.Notification) (map[string]string, error) {

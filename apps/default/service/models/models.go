@@ -27,6 +27,8 @@ const (
 	// MessageBodyTextKey and MessageBodyDefaultKey are channel-agnostic template body types.
 	MessageBodyTextKey    = "text"
 	MessageBodyDefaultKey = "default"
+	// MessageBodyHTMLKey is the HTML email body type; it is rendered with html/template.
+	MessageBodyHTMLKey = "html"
 
 	// ExtraKeyWhatsAppTemplate carries the JSON-encoded WhatsApp template definition
 	// (template.extra["whatsapp"]) to the WhatsApp integration.
