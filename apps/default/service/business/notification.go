@@ -15,6 +15,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/antinvestor/service-notification/pkg/attachment"
+	"github.com/antinvestor/service-notification/pkg/templating"
 	"github.com/pitabwire/frame/v3/data"
 	fevents "github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/frame/v3/security"
@@ -805,6 +806,21 @@ func parseTemplateSaveData(input map[string]any) (channels map[string]string, su
 	return channels, subject, nil
 }
 
+// checkTemplateBodies rejects an html body that html/template cannot parse or
+// escape, since it would fail at every send. Other bodies are plain text.
+func checkTemplateBodies(name, languageCode string, channels map[string]string) error {
+	body, ok := channels[models.MessageBodyHTMLKey]
+	if !ok {
+		return nil
+	}
+	if err := templating.CheckHTML(body); err != nil {
+		return connect.Errorf(connect.CodeInvalidArgument,
+			"template %q language %q: %s body cannot be rendered as HTML: %v",
+			name, languageCode, models.MessageBodyHTMLKey, err)
+	}
+	return nil
+}
+
 // upsertTemplate returns the template with the given name, creating it if absent. When it already
 // exists, extra is merged over the stored extra map. The returned bool is true if the row was created.
 func (nb *notificationBusiness) upsertTemplate(ctx context.Context, name string, extra map[string]any) (*models.Template, bool, error) {
@@ -888,6 +904,11 @@ func (nb *notificationBusiness) TemplateSave(ctx context.Context, req *notificat
 
 	channels, subject, err := parseTemplateSaveData(req.GetData().AsMap())
 	if err != nil {
+		return nil, err
+	}
+
+	// Validate before any write so a rejected request stores nothing.
+	if err = checkTemplateBodies(req.GetName(), req.GetLanguageCode(), channels); err != nil {
 		return nil, err
 	}
 
