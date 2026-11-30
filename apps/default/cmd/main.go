@@ -171,7 +171,8 @@ func main() {
 			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
 			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
 			events2.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli,
-				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)),
+				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo,
+				events2.WithOutQueueRootTemplates(cfg.RootTemplateTenantID, cfg.RootTemplatePartitionID))),
 	)
 
 	svc.Init(ctx, serviceOptions...)

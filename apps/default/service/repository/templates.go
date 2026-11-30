@@ -27,6 +27,18 @@ type TemplateRepository interface {
 	GetByNameIn(ctx context.Context, name string, owner TemplateOwner) (*models.Template, error)
 }
 
+// Platform root tenancy: templates registered there are the shared defaults every
+// partition falls back to.
+const (
+	PlatformRootTenantID    = "c2f4j7au6s7f91uqnojg"
+	PlatformRootPartitionID = "c2f4j7au6s7f91uqnokg"
+)
+
+// PlatformRootTemplates is the default root partition for templates.
+func PlatformRootTemplates() TemplateOwner {
+	return TemplateOwner{TenantID: PlatformRootTenantID, PartitionID: PlatformRootPartitionID}
+}
+
 // TemplateOwner is the tenant and partition a template row belongs to.
 type TemplateOwner struct {
 	TenantID    string

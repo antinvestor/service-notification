@@ -199,3 +199,56 @@ func (s *LaneTestSuite) TestReleaseRoutesClientRouteAfterEmitFailure() {
 		require.Equal(t, 1, routes)
 	})
 }
+
+// Release re-routes a released outbound notification whose routing never happened, but
+// never an inbound one: inbound notifications are not sent anywhere.
+func (s *LaneTestSuite) TestReleaseReroutesOnlyOutbound() {
+	testCases := []struct {
+		name      string
+		outbound  bool
+		wantRoute bool
+	}{
+		{name: "outbound released but never routed is re-routed", outbound: true, wantRoute: true},
+		{name: "inbound released but never routed is left alone", outbound: false, wantRoute: false},
+	}
+
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		svc, ctx, res := s.CreateService(t, dep)
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := &laneRecorder{}
+				nb := business.NewNotificationBusiness(ctx, svc.WorkManager(), rec, nil, nil,
+					res.NotificationRepo, res.NotificationStatusRepo, res.LanguageRepo, res.TemplateRepo,
+					res.TemplateDataRepo, res.RouteRepo)
+
+				released := time.Now()
+				n := &models.Notification{OutBound: tc.outbound, RecipientContactID: "contact-1", Message: "hello",
+					ReleasedAt: &released, State: int32(commonv1.STATE_CHECKED)}
+				n.GenID(ctx)
+				require.NoError(t, res.NotificationRepo.Create(ctx, n))
+
+				pipe, err := nb.Release(ctx, &notificationv1.ReleaseRequest{Id: []string{n.GetID()}})
+				require.NoError(t, err)
+				require.NoError(t, workerpool.ConsumeResultStream(ctx, pipe, func(*notificationv1.ReleaseResponse) error { return nil }))
+
+				routes := 0
+				for _, e := range rec.emits {
+					if e.name == events.NotificationOutRouteEvent {
+						routes++
+						require.Equal(t, n.GetID(), e.payload)
+					}
+				}
+				stored, err := res.NotificationRepo.GetByID(ctx, n.GetID())
+				require.NoError(t, err)
+				if tc.wantRoute {
+					require.Equal(t, 1, routes)
+					require.True(t, stored.RoutingClaimed, "re-routing takes the routing claim")
+					return
+				}
+				require.Zero(t, routes, "an inbound notification is never sent out")
+				require.False(t, stored.RoutingClaimed, "and its routing is not claimed")
+			})
+		}
+	})
+}

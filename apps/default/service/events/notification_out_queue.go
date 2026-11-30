@@ -37,6 +37,9 @@ type NotificationOutQueue struct {
 	templateRepo           repository.TemplateRepository
 	templateDataRepo       repository.TemplateDataRepository
 	routeRepo              repository.RouteRepository
+
+	// rootTemplates is the tenancy whose templates every partition may render.
+	rootTemplates repository.TemplateOwner
 }
 
 // NewNotificationOutQueue creates a new NotificationOutQueue event handler
@@ -44,9 +47,10 @@ func NewNotificationOutQueue(ctx context.Context, qMan queue.Manager, eventMan e
 	profileCli profilev1connect.ProfileServiceClient, tenancyCli tenancyv1connect.TenancyServiceClient,
 	notificationRepo repository.NotificationRepository, notificationStatusRepo repository.NotificationStatusRepository,
 	languageRepo repository.LanguageRepository, templateRepo repository.TemplateRepository,
-	templateDataRepo repository.TemplateDataRepository, routeRepo repository.RouteRepository) *NotificationOutQueue {
+	templateDataRepo repository.TemplateDataRepository, routeRepo repository.RouteRepository,
+	opts ...OutQueueOption) *NotificationOutQueue {
 
-	return &NotificationOutQueue{
+	event := &NotificationOutQueue{
 		qMan:                   qMan,
 		eventMan:               eventMan,
 		profileCli:             profileCli,
@@ -57,6 +61,25 @@ func NewNotificationOutQueue(ctx context.Context, qMan queue.Manager, eventMan e
 		templateRepo:           templateRepo,
 		templateDataRepo:       templateDataRepo,
 		routeRepo:              routeRepo,
+		rootTemplates:          repository.PlatformRootTemplates(),
+	}
+	for _, opt := range opts {
+		opt(event)
+	}
+	return event
+}
+
+// OutQueueOption configures the NotificationOutQueue handler.
+type OutQueueOption func(*NotificationOutQueue)
+
+// WithOutQueueRootTemplates sets the tenancy whose templates every partition may
+// render (the platform root partition by default). Empty values keep the default.
+func WithOutQueueRootTemplates(tenantID, partitionID string) OutQueueOption {
+	return func(event *NotificationOutQueue) {
+		owner := repository.TemplateOwner{TenantID: tenantID, PartitionID: partitionID}
+		if owner.Valid() {
+			event.rootTemplates = owner
+		}
 	}
 }
 
@@ -211,6 +234,20 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 	// queued and may be the root partition's shared copy, which the notification's own
 	// tenancy cannot read; it is read by id under the system scope.
 	tmplCtx := repository.SystemScope(ctx, "render the template a notification was queued with")
+	tmpl, err := event.templateRepo.GetByID(tmplCtx, n.TemplateID)
+	if err != nil {
+		logger.WithError(err).WithField("template_id", n.TemplateID).Error("could not get template")
+		return nil, err
+	}
+	if err = event.checkTemplateTenancy(n, tmpl); err != nil {
+		logger.WithError(err).WithFields(map[string]any{
+			"template_id":            tmpl.GetID(),
+			"template_partition":     tmpl.PartitionID,
+			"notification_partition": n.PartitionID,
+		}).Error("refusing to render a template from another partition")
+		return nil, err
+	}
+
 	tmplDataList, err := event.templateDataFor(tmplCtx, n)
 	if err != nil {
 		logger.WithError(err).WithFields(map[string]any{
@@ -246,11 +283,6 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 
 	// WhatsApp business-initiated messages need a Meta-approved template; carry its
 	// definition (template.extra["whatsapp"]) to the integration so it can send one.
-	tmpl, err := event.templateRepo.GetByID(tmplCtx, n.TemplateID)
-	if err != nil {
-		logger.WithError(err).WithField("template_id", n.TemplateID).Error("could not get template")
-		return nil, err
-	}
 	if waDef, ok := tmpl.Extra[models.RouteTypeWhatsAppForm]; ok && waDef != nil {
 		encoded, encErr := json.Marshal(waDef)
 		if encErr != nil {
@@ -260,6 +292,26 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 	}
 
 	return templateMap, nil
+}
+
+// errTemplateTenancy is returned when a notification refers to a template of a
+// partition it may not use.
+var errTemplateTenancy = errors.New("template belongs to another partition")
+
+// checkTemplateTenancy allows a notification to render only a template of its own
+// tenancy or of the root partition. Sends resolve templates that way already; this
+// keeps a template id that points elsewhere (a stale or forged row, the legacy
+// lookup) from being rendered. A notification without tenancy (security disabled)
+// is not checked.
+func (event *NotificationOutQueue) checkTemplateTenancy(n *models.Notification, tmpl *models.Template) error {
+	if n.TenantID == "" && n.PartitionID == "" {
+		return nil
+	}
+	owner := repository.TemplateOwner{TenantID: tmpl.TenantID, PartitionID: tmpl.PartitionID}
+	if owner == (repository.TemplateOwner{TenantID: n.TenantID, PartitionID: n.PartitionID}) || owner == event.rootTemplates {
+		return nil
+	}
+	return fmt.Errorf("template %s (%s): %w", tmpl.Name, tmpl.GetID(), errTemplateTenancy)
 }
 
 // templateDataFor returns the notification's template bodies in its language: by

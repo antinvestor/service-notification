@@ -26,6 +26,13 @@ func TestMigrateColumnsSuite(t *testing.T) {
 }
 
 func (s *MigrateColumnsSuite) migrated(t *testing.T, dep *definition.DependencyOption) (context.Context, pool.Pool) {
+	return migratedPool(t, dep)
+}
+
+// migratedPool starts the service on a fresh database, migrates it and returns the
+// migration pool, which connects as the database owner.
+func migratedPool(t *testing.T, dep *definition.DependencyOption) (context.Context, pool.Pool) {
+	t.Helper()
 	ctx := t.Context()
 	cfg, err := config.FromEnv[aconfig.NotificationConfig]()
 	require.NoError(t, err)
