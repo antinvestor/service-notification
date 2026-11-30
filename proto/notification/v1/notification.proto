@@ -263,7 +263,8 @@ service NotificationService {
       "notification_status_view",
       "notification_status_update",
       "template_manage",
-      "template_view"
+      "template_view",
+      "layout_manage"
     ]
     role_bindings: [
       {
@@ -275,7 +276,8 @@ service NotificationService {
           "notification_status_view",
           "notification_status_update",
           "template_manage",
-          "template_view"
+          "template_view",
+          "layout_manage"
         ]
       },
       {
@@ -287,7 +289,8 @@ service NotificationService {
           "notification_status_view",
           "notification_status_update",
           "template_manage",
-          "template_view"
+          "template_view",
+          "layout_manage"
         ]
       },
       {
@@ -324,7 +327,8 @@ service NotificationService {
           "notification_status_view",
           "notification_status_update",
           "template_manage",
-          "template_view"
+          "template_view",
+          "layout_manage"
         ]
       }
     ]

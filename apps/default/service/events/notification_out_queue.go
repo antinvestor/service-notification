@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"buf.build/gen/go/antinvestor/profile/connectrpc/go/v2/profile/v1/profilev1connect"
 	"buf.build/gen/go/antinvestor/tenancy/connectrpc/go/v2/tenancy/v1/tenancyv1connect"
 	tenancyv1 "buf.build/gen/go/antinvestor/tenancy/protocolbuffers/go/tenancy/v1"
+	"github.com/antinvestor/service-notification/apps/default/service/layouts"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/antinvestor/service-notification/pkg/constants"
@@ -40,6 +43,12 @@ type NotificationOutQueue struct {
 
 	// rootTemplates is the tenancy whose templates every partition may render.
 	rootTemplates repository.TemplateOwner
+
+	// layouts resolves the layout html email bodies are wrapped in; nil sends them as
+	// rendered.
+	layouts *layouts.Resolver
+	// fullDocuments remembers templates already logged as full documents.
+	fullDocuments sync.Map
 }
 
 // NewNotificationOutQueue creates a new NotificationOutQueue event handler
@@ -81,6 +90,11 @@ func WithOutQueueRootTemplates(tenantID, partitionID string) OutQueueOption {
 			event.rootTemplates = owner
 		}
 	}
+}
+
+// WithOutQueueLayouts wraps html email bodies in the partition's email layout.
+func WithOutQueueLayouts(resolver *layouts.Resolver) OutQueueOption {
+	return func(event *NotificationOutQueue) { event.layouts = resolver }
 }
 
 func (event *NotificationOutQueue) Name() string {
@@ -138,6 +152,11 @@ func (event *NotificationOutQueue) Execute(ctx context.Context, payload any) err
 	}
 
 	templateMap, err = event.formatOutboundNotification(ctx, logger, n, templateMap)
+	if errors.Is(err, errLayoutUnavailable) {
+		// Transient (database or tenancy service): retry rather than fail the send.
+		logger.WithError(err).Warn("could not resolve the email layout")
+		return err
+	}
 	if err != nil {
 		logger.WithError(err).Error("could not format outbound notification")
 
@@ -277,6 +296,10 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 		}
 	}
 
+	if err = event.applyLayout(ctx, logger, n, tmpl, templateMap); err != nil {
+		return nil, err
+	}
+
 	if n.NotificationType != models.RouteTypeWhatsAppForm {
 		return templateMap, nil
 	}
@@ -292,6 +315,87 @@ func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Contex
 	}
 
 	return templateMap, nil
+}
+
+// errLayoutUnavailable marks a failure to resolve the email layout, which is
+// retried instead of failing the notification.
+var errLayoutUnavailable = errors.New("email layout unavailable")
+
+// LayoutOptOutKey is the template extra that, set to LayoutOptOutNone, sends the
+// template's html body without the partition's layout.
+const (
+	LayoutOptOutKey  = "layout"
+	LayoutOptOutNone = "none"
+)
+
+// applyLayout puts a rendered html body in the layout of the notification's
+// partition and adds the layout's text header and footer to an email's text body.
+//
+// A template whose html body is already a full document (it has <html> or <body>,
+// or a doctype) is sent as is, text part included: wrapping it would nest documents,
+// and extracting its body would drop its own head styles and branding. Such templates are logged once per process so
+// they can be moved to content-only bodies. A template whose extra has layout:
+// "none" is never wrapped.
+//
+// Only email notifications are wrapped, and only they resolve a layout: an SMS,
+// WhatsApp or other notification is sent exactly as rendered even when its template
+// also has an html body, and does not depend on the layout store or the tenancy
+// service. EMAIL_LAYOUT_DEFAULT_ENABLED=false turns off only the platform's
+// built-in layout; a layout saved by the partition or an ancestor still applies,
+// so email layouts are resolved either way.
+func (event *NotificationOutQueue) applyLayout(ctx context.Context, logger *util.LogEntry, n *models.Notification,
+	tmpl *models.Template, templateMap map[string]string) error {
+	if event.layouts == nil || n.NotificationType != models.RouteTypeEmailForm || layoutOptedOut(tmpl) {
+		return nil
+	}
+	htmlBody, hasHTML := templateMap[models.MessageBodyHTMLKey]
+	textBody, hasText := templateMap[models.MessageBodyTextKey]
+	if hasHTML && templating.IsFullDocument(htmlBody) {
+		if _, logged := event.fullDocuments.LoadOrStore(tmpl.GetID(), struct{}{}); !logged {
+			logger.WithFields(map[string]any{"template_id": tmpl.GetID(), "template_name": tmpl.Name}).
+				Info("html template body is a full document; sending it without the partition's email layout")
+		}
+		return nil
+	}
+	if !hasHTML && !hasText {
+		return nil
+	}
+
+	resolved, err := event.layouts.Resolve(ctx, n.TenantID, n.PartitionID)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errLayoutUnavailable, err)
+	}
+	if !resolved.Wraps() {
+		return nil
+	}
+	subject := templateMap[models.ExtraKeySubject]
+	fields := map[string]any{"layout_source": resolved.Source, "layout_partition": resolved.PartitionID,
+		"layout_version": resolved.Version}
+	if hasHTML {
+		// A stored layout was validated when it was saved; if it still fails to render,
+		// the body goes out as rendered rather than not at all.
+		if wrapped, wrapErr := templating.WrapHTML(resolved.Layout, htmlBody, subject); wrapErr != nil {
+			logger.WithError(wrapErr).WithFields(fields).Error("email layout failed to render; sending the body without it")
+		} else {
+			templateMap[models.MessageBodyHTMLKey] = wrapped
+		}
+	}
+	if hasText {
+		if wrapped, wrapErr := templating.WrapText(resolved.Layout, textBody, subject); wrapErr != nil {
+			logger.WithError(wrapErr).WithFields(fields).Error("email layout text failed to render; sending the text without it")
+		} else {
+			templateMap[models.MessageBodyTextKey] = wrapped
+		}
+	}
+	return nil
+}
+
+func layoutOptedOut(tmpl *models.Template) bool {
+	if tmpl == nil {
+		return false
+	}
+	v, ok := tmpl.Extra[LayoutOptOutKey].(string)
+	return ok && strings.EqualFold(strings.TrimSpace(v), LayoutOptOutNone)
 }
 
 // errTemplateTenancy is returned when a notification refers to a template of a
