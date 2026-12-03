@@ -90,6 +90,9 @@ func (ms *messageToSend) reportFailure(ctx context.Context, log *util.LogEntry, 
 			return err
 		}
 
+		if sendErr.MarketingOptOut() {
+			extras["marketing_opt_out"] = true
+		}
 		if fallback := sendErr.Fallback(); fallback != "" {
 			extras["fallback_channel"] = fallback
 		}

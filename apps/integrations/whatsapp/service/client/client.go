@@ -19,6 +19,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/integrations/whatsapp/config"
 	"github.com/antinvestor/service-notification/pkg/integration/credentials"
 	"github.com/antinvestor/service-notification/pkg/utility"
+	"github.com/pitabwire/util"
 )
 
 // Credential keys stored per connection in the settings service.
@@ -44,7 +45,11 @@ const (
 type TemplateDefinition struct {
 	// Name of the Meta-approved message template.
 	Name string `json:"name"`
-	// Language code registered with the template (e.g. en_US). Falls back to the notification language.
+	// Languages maps the notification language code to the Meta language code the
+	// template was approved in, e.g. {"en":"en","sw":"sw"}.
+	Languages map[string]string `json:"languages"`
+	// Language is the fixed Meta language code used when Languages has no entry for the
+	// notification language (e.g. en_US). Falls back to the notification language.
 	Language string `json:"language"`
 	// Params lists payload keys, in the order of the template body placeholders {{1}}, {{2}}...
 	Params []string `json:"params"`
@@ -109,7 +114,7 @@ func (c *Client) Send(ctx context.Context, headers map[string]string, notificati
 		return nil, errors.New("recipient has no phone number")
 	}
 
-	body, templateName, err := buildMessage(to, notification)
+	body, templateName, err := buildMessage(ctx, to, notification)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +132,7 @@ func (c *Client) Send(ctx context.Context, headers map[string]string, notificati
 }
 
 // buildMessage renders the Cloud API request body for the notification.
-func buildMessage(to string, notification *notificationv1.Notification) (map[string]any, string, error) {
+func buildMessage(ctx context.Context, to string, notification *notificationv1.Notification) (map[string]any, string, error) {
 	extras := notification.GetExtras().AsMap()
 
 	if raw, ok := extras[ExtraKeyTemplate].(string); ok && raw != "" {
@@ -145,13 +150,35 @@ func buildMessage(to string, notification *notificationv1.Notification) (map[str
 		return body, def.Name, nil
 	}
 
+	if spec, present, parseErr := parseInteractive(notification.GetPayload().AsMap()); present {
+		interactive, err := buildInteractive(spec)
+		if parseErr != nil {
+			err = parseErr
+		}
+		if err != nil {
+			// Never dropped: the notification's text is the complete fallback.
+			util.Log(ctx).WithError(err).WithField("notification_id", notification.GetId()).
+				Warn("whatsapp interactive spec is invalid, sending the text body instead")
+			return textMessage(to, notification)
+		}
+		return map[string]any{
+			"messaging_product": messagingProduct,
+			"recipient_type":    "individual",
+			"to":                to,
+			"type":              "interactive",
+			"interactive":       interactive,
+		}, "", nil
+	}
+
+	return textMessage(to, notification)
+}
+
+func textMessage(to string, notification *notificationv1.Notification) (map[string]any, string, error) {
 	text := notification.GetData()
 	if text == "" {
 		return nil, "", errors.New("notification has no message body")
 	}
-	if len(text) > maxTextBodyLength {
-		text = text[:maxTextBodyLength]
-	}
+	text = truncateRunes(text, maxTextBodyLength, "")
 	return map[string]any{
 		"messaging_product": messagingProduct,
 		"recipient_type":    "individual",
@@ -164,13 +191,7 @@ func buildMessage(to string, notification *notificationv1.Notification) (map[str
 func templateMessage(to string, def TemplateDefinition, notification *notificationv1.Notification) (map[string]any, error) {
 	payload := notification.GetPayload().AsMap()
 
-	language := def.Language
-	if language == "" {
-		language = notification.GetLanguage()
-	}
-	if language == "" {
-		language = defaultTemplateLang
-	}
+	language := def.languageFor(notification.GetLanguage())
 
 	var components []map[string]any
 	if len(def.HeaderParams) > 0 {
@@ -203,6 +224,36 @@ func templateMessage(to string, def TemplateDefinition, notification *notificati
 		"type":              "template",
 		"template":          template,
 	}, nil
+}
+
+// languageFor resolves the Meta language code for a notification language:
+// languages[language] (exact, then case-insensitive, then the primary subtag, so
+// "sw-KE" finds "sw"), then the fixed language, then the notification language, then en.
+func (def TemplateDefinition) languageFor(notificationLanguage string) string {
+	notificationLanguage = strings.TrimSpace(notificationLanguage)
+	if notificationLanguage != "" && len(def.Languages) > 0 {
+		candidates := []string{notificationLanguage, strings.ToLower(notificationLanguage)}
+		if primary, _, found := strings.Cut(strings.ReplaceAll(notificationLanguage, "_", "-"), "-"); found {
+			candidates = append(candidates, primary, strings.ToLower(primary))
+		}
+		for _, candidate := range candidates {
+			if code := strings.TrimSpace(def.Languages[candidate]); code != "" {
+				return code
+			}
+		}
+		for key, code := range def.Languages {
+			if strings.EqualFold(key, notificationLanguage) && strings.TrimSpace(code) != "" {
+				return strings.TrimSpace(code)
+			}
+		}
+	}
+	if def.Language != "" {
+		return def.Language
+	}
+	if notificationLanguage != "" {
+		return notificationLanguage
+	}
+	return defaultTemplateLang
 }
 
 func textParameters(keys []string, payload map[string]any) ([]map[string]any, error) {

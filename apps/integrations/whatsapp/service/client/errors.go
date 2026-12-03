@@ -29,6 +29,9 @@ const (
 	codeReEngagementRequired   = 131047
 	codeBusinessRateLimit      = 80007
 	codeExperimentalRestricted = 131030
+	// codeMarketingOptOut: the user stopped marketing messages from the business. Final;
+	// another channel must not be tried in its place.
+	codeMarketingOptOut = 131050
 )
 
 // FallbackChannel is the channel a WhatsApp delivery failure can be retried on.
@@ -54,6 +57,9 @@ func (e *SendError) Error() string {
 
 // Retriable reports whether re-sending the same message later may succeed.
 func (e *SendError) Retriable() bool {
+	if e.MarketingOptOut() {
+		return false
+	}
 	switch e.Code {
 	case codeThroughputLimit, codePairRateLimit, codeSpamRateLimit, codeBusinessRateLimit,
 		codeAPIUnknown, codeAPIService, codeGenericUserError, codeServiceUnavailable:
@@ -74,6 +80,12 @@ func (e *SendError) Fallback() string {
 		return FallbackChannel
 	}
 	return ""
+}
+
+// MarketingOptOut reports that the recipient stopped marketing messages (131050): the
+// send failed permanently and must not fall back to another channel.
+func (e *SendError) MarketingOptOut() bool {
+	return e.Code == codeMarketingOptOut
 }
 
 // Credential reports auth/permission failures that need operator attention rather than
