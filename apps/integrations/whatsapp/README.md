@@ -138,11 +138,11 @@ complete text fallback (numbered options).
 
 Outside WhatsApp's 24-hour window only an approved template is delivered, so the
 sign-in code needs a Meta **authentication** template (e.g. `stawi_login_code`, English
-and Swahili, with a copy-code button). Put it on the contact verification template's
+only, with a copy-code button). Put it on the contact verification template's
 `extra.whatsapp`:
 
 ```json
-{"name": "stawi_login_code", "languages": {"en": "en", "sw": "sw"}, "params": ["code"], "button_params": ["code"]}
+{"name": "stawi_login_code", "language": "en", "languages": {"en": "en"}, "params": ["code"], "button_params": ["code"]}
 ```
 
 `button_params` fills dynamic URL / copy-code buttons in order (button index 0, 1, ...),
@@ -201,7 +201,10 @@ templates.Template{
 `params` (and optional `header_params`) list payload keys in the order of the Meta
 template placeholders. The Meta language code is resolved as
 `languages[notification language]` (exact, case-insensitive, then the primary subtag:
-`sw-KE` → `sw`), then the fixed `language`, then the notification language, then `en`. When the extra is present the worker sends a template message;
+`sw-KE` → `sw`), then the fixed `language`, then `en`. A notification language the
+definition does not map is never sent to Meta (Meta rejects a template language it has not
+approved), so an English-only template (`"languages": {"en": "en"}`) reaches a Swahili
+contact in `en`. When the extra is present the worker sends a template message;
 otherwise it sends the rendered `whatsapp` (or `text`/`default`/`sms`) body as text.
 
 ## Failure handling
