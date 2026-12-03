@@ -22,6 +22,50 @@ type NotificationStatusSave struct {
 	eventMan               events.Manager
 	NotificationRepo       repository.NotificationRepository
 	notificationStatusRepo repository.NotificationStatusRepository
+	// routeRepo, when set, lets a fallback be skipped when no route of its channel
+	// exists (a deployment with no SMS provider); priorityPartition is where sign-in
+	// codes are routed (as in NotificationOutRoute).
+	routeRepo         repository.RouteRepository
+	priorityPartition string
+}
+
+// StatusExtraDeliveryError is the status extra naming, in a word a caller can act on,
+// why a send could not be delivered at all.
+const StatusExtraDeliveryError = "delivery_error"
+
+// DeliveryErrorUnreachable: the provider cannot reach the recipient on the channel
+// (e.g. the number is not on WhatsApp) and no other channel can carry the message.
+// The caller should ask for another contact (an email address, or a WhatsApp number).
+const DeliveryErrorUnreachable = "recipient_unreachable"
+
+// WithFallbackRoutes makes a failed send fall back only when a send route of the
+// fallback channel exists for it; otherwise its failure is final and says so.
+func (e *NotificationStatusSave) WithFallbackRoutes(routeRepo repository.RouteRepository, priorityPartition string) *NotificationStatusSave {
+	e.routeRepo, e.priorityPartition = routeRepo, priorityPartition
+	return e
+}
+
+// fallbackRouteExists reports whether a send route of channel could carry n's fallback:
+// in n's partition or, for a sign-in code, the priority partition.
+func (e *NotificationStatusSave) fallbackRouteExists(ctx context.Context, n *models.Notification, channel string) (bool, error) {
+	if e.routeRepo == nil {
+		return true, nil // not configured: behave as before and let routing decide
+	}
+	partitions := []string{n.PartitionID}
+	if n.OptOutExempt && e.priorityPartition != "" && len(PriorityChannels([]string{channel})) > 0 {
+		partitions = append(partitions, e.priorityPartition)
+	}
+	scope := repository.SystemScope(ctx, "fallback route check")
+	for _, p := range partitions {
+		routes, err := e.routeRepo.GetByModeTypeAndPartitionID(scope, models.RouteModeTransmit, channel, p)
+		if err != nil {
+			return false, err
+		}
+		if len(routes) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // NewNotificationStatusSave creates a new NotificationStatusSave event handler
@@ -198,6 +242,24 @@ func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *u
 
 	channel := nStatus.Extra.GetString(models.StatusExtraFallbackChannel)
 	if channel == "" || channel == n.NotificationType {
+		return nil
+	}
+
+	if exists, err := e.fallbackRouteExists(ctx, n, channel); err != nil {
+		logger.WithError(err).Error("could not look up fallback routes")
+		return err
+	} else if !exists {
+		// Nothing else can carry it (no SMS provider): the failure is final and names why,
+		// so the sender (e.g. the sign-in flow) can ask for another contact instead of
+		// waiting for a retry that will never come.
+		nStatus.Extra[StatusExtraDeliveryError] = DeliveryErrorUnreachable
+		nStatus.Extra["fallback_unavailable"] = channel
+		if _, err := e.notificationStatusRepo.SetExtra(ctx, nStatus.GetID(), nStatus.Extra); err != nil {
+			logger.WithError(err).Warn("could not record the final delivery error on the status")
+		}
+		logger.WithFields(map[string]any{"channel": n.NotificationType, "fallback_channel": channel,
+			"contact_id": n.RecipientContactID}).
+			Warn("recipient unreachable: the provider cannot deliver on this channel and no route of the fallback channel exists")
 		return nil
 	}
 

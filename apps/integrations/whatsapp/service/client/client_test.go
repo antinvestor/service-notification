@@ -270,6 +270,12 @@ func TestSendErrorClassification(t *testing.T) {
 		{name: "server error without body", httpStatus: 503, body: ``, wantRetry: true},
 		{name: "http 429 without code", httpStatus: 429, body: `{"error":{"message":"slow down","code":4}}`, wantCode: 4, wantRetry: true},
 		{name: "garbage body", httpStatus: 502, body: `<html>bad gateway</html>`, wantRetry: true},
+		{name: "user stopped marketing messages", httpStatus: 400,
+			body:     `{"error":{"message":"User has stopped marketing messages","code":131050}}`,
+			wantCode: 131050},
+		{name: "marketing opt-out is final even on 429", httpStatus: 429,
+			body:     `{"error":{"message":"User has stopped marketing messages","code":131050}}`,
+			wantCode: 131050},
 	}
 
 	for _, tt := range tests {
@@ -321,4 +327,135 @@ func TestNormaliseMSISDN(t *testing.T) {
 	} {
 		require.Equal(t, want, NormaliseMSISDN(input), fmt.Sprintf("input %q", input))
 	}
+}
+
+func TestTemplateLanguageResolution(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		def          TemplateDefinition
+		notification string
+		want         string
+	}{
+		{name: "languages map wins", def: TemplateDefinition{Languages: map[string]string{"en": "en_US", "sw": "sw"}, Language: "en"},
+			notification: "sw", want: "sw"},
+		{name: "map is case-insensitive", def: TemplateDefinition{Languages: map[string]string{"sw": "sw"}},
+			notification: "SW", want: "sw"},
+		{name: "region falls to primary subtag", def: TemplateDefinition{Languages: map[string]string{"sw": "sw"}},
+			notification: "sw-KE", want: "sw"},
+		{name: "unmapped language uses fixed language", def: TemplateDefinition{Languages: map[string]string{"sw": "sw"}, Language: "en_US"},
+			notification: "fr", want: "en_US"},
+		{name: "no map uses fixed language", def: TemplateDefinition{Language: "en_US"}, notification: "sw", want: "en_US"},
+		{name: "nothing configured uses notification language", def: TemplateDefinition{}, notification: "sw", want: "sw"},
+		{name: "nothing at all is en", def: TemplateDefinition{Languages: map[string]string{"sw": "sw"}}, want: "en"},
+		{name: "empty mapping is ignored", def: TemplateDefinition{Languages: map[string]string{"sw": " "}, Language: "en"},
+			notification: "sw", want: "en"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, tt.def.languageFor(tt.notification))
+		})
+	}
+}
+
+func TestSendTemplateUsesLanguagesMap(t *testing.T) {
+	t.Parallel()
+
+	graph := &graphStub{status: http.StatusOK, body: acceptedResponse}
+	cli := newTestClient(t, graph)
+
+	payload, _ := structpb.NewStruct(map[string]any{"count": "3", "link": "https://x/d"})
+	extras, _ := structpb.NewStruct(map[string]any{
+		ExtraKeyTemplate: `{"name":"stawi_job_matches","languages":{"en":"en","sw":"sw"},"language":"en","params":["count","link"]}`,
+	})
+	n := textNotification("")
+	n.Language = "sw"
+	n.Payload = payload
+	n.Extras = extras
+
+	_, err := cli.Send(context.Background(), headersFor("route-wa"), n)
+	require.NoError(t, err)
+	tmpl := graph.last(t).body["template"].(map[string]any)
+	require.Equal(t, "sw", tmpl["language"].(map[string]any)["code"])
+	params := tmpl["components"].([]any)[0].(map[string]any)["parameters"].([]any)
+	require.Equal(t, "3", params[0].(map[string]any)["text"])
+	require.Equal(t, "https://x/d", params[1].(map[string]any)["text"])
+}
+
+// Service-wide credentials (the deployment's secret) send every message without a
+// settings lookup; a route with no stored credentials then still works.
+func TestSendUsesServiceWideCredentials(t *testing.T) {
+	t.Parallel()
+
+	graph := &graphStub{status: http.StatusOK, body: acceptedResponse}
+	cli := newTestClient(t, graph)
+	cli.cfg.AccessToken, cli.cfg.PhoneNumberID = "env-token", "777"
+
+	_, err := cli.Send(context.Background(), headersFor("route-unknown"), textNotification("hi"))
+	require.NoError(t, err)
+	req := graph.last(t)
+	require.Equal(t, "/v21.0/777/messages", req.path)
+	require.Equal(t, "Bearer env-token", req.auth)
+
+	// Only one of the two set: the connection's stored credentials are used.
+	cli2 := newTestClient(t, graph)
+	cli2.cfg.AccessToken = "env-token"
+	_, err = cli2.Send(context.Background(), headersFor("route-wa"), textNotification("hi"))
+	require.NoError(t, err)
+	require.Equal(t, "Bearer tok-123", graph.last(t).auth)
+}
+
+// One app, several numbers: the shared token sends from the number of the message's
+// send route, other routes from the default number.
+func TestSendFromTheRoutesNumber(t *testing.T) {
+	t.Parallel()
+
+	graph := &graphStub{status: http.StatusOK, body: acceptedResponse}
+	cli := newTestClient(t, graph)
+	cli.cfg.AccessToken, cli.cfg.PhoneNumberID = "shared-token", "111"
+	cli.sendRoutes = config.ParsePairs("route-tx-stawicv=222")
+
+	_, err := cli.Send(context.Background(), headersFor("route-tx-stawicv"), textNotification("kazi"))
+	require.NoError(t, err)
+	require.Equal(t, "/v21.0/222/messages", graph.last(t).path)
+	require.Equal(t, "Bearer shared-token", graph.last(t).auth)
+
+	_, err = cli.Send(context.Background(), headersFor("route-tx-platform"), textNotification("code 1234"))
+	require.NoError(t, err)
+	require.Equal(t, "/v21.0/111/messages", graph.last(t).path)
+}
+
+func TestParsePairs(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, map[string]string{"a": "1", "b": "2"}, config.ParsePairs(" a=1, b = 2 ,,c=, =3,d"))
+	require.Empty(t, config.ParsePairs(""))
+}
+
+// An authentication template (the sign-in code) fills its copy-code button with the
+// code, as Meta requires.
+func TestSendAuthenticationTemplateFillsTheButton(t *testing.T) {
+	t.Parallel()
+
+	graph := &graphStub{status: http.StatusOK, body: acceptedResponse}
+	cli := newTestClient(t, graph)
+	payload, _ := structpb.NewStruct(map[string]any{"code": "731905"})
+	extras, _ := structpb.NewStruct(map[string]any{
+		ExtraKeyTemplate: `{"name":"stawi_login_code","languages":{"en":"en","sw":"sw"},"params":["code"],"button_params":["code"]}`,
+	})
+	_, err := cli.Send(context.Background(), headersFor("route-wa"), &notificationv1.Notification{
+		Id: "otp-1", Recipient: &commonv1.ContactLink{Detail: "254712345678"}, Payload: payload, Extras: extras,
+		Language: "sw", Data: "731905",
+	})
+	require.NoError(t, err)
+	tmpl := graph.last(t).body["template"].(map[string]any)
+	require.Equal(t, "sw", tmpl["language"].(map[string]any)["code"])
+	components := tmpl["components"].([]any)
+	require.Len(t, components, 2)
+	button := components[1].(map[string]any)
+	require.Equal(t, "button", button["type"])
+	require.Equal(t, "url", button["sub_type"])
+	require.Equal(t, "0", button["index"])
+	require.Equal(t, "731905", button["parameters"].([]any)[0].(map[string]any)["text"])
 }

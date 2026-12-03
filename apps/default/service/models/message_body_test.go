@@ -104,6 +104,13 @@ func TestNewFallbackNotification(t *testing.T) {
 	if child.RecipientContactID != "contact-1" || child.LanguageID != "lang-1" || child.TemplateID != "tmpl-1" || child.Message != "hello" {
 		t.Fatalf("child must copy content: %+v", child)
 	}
+	if child.OptOutExempt {
+		t.Fatal("an ordinary send's fallback is not exempt from opt-outs")
+	}
+	parent.OptOutExempt = true
+	if !NewFallbackNotification(context.Background(), parent, RouteTypeSMSForm).OptOutExempt {
+		t.Fatal("a sign-in code's fallback must stay exempt from opt-outs")
+	}
 	child.Payload["code"] = "changed"
 	if parent.Payload["code"] != "1234" {
 		t.Fatal("child payload must be a copy, not shared with the parent")

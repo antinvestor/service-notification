@@ -44,6 +44,23 @@ func NewClient(cfg *config.AfricasTalkingConfig, profileCli profilev1connect.Pro
 // extractCredentials returns the Africa's Talking credentials for a queued message.
 // Explicit key headers win; otherwise the connection (or route) named in the headers is
 // resolved from the settings service.
+// CredentialCallbackToken is the per-connection secret Africa's Talking callbacks
+// carry in their URL (?token=...), stored with the route's credentials.
+const CredentialCallbackToken = "callback_token"
+
+// CallbackToken is the callback secret of route: the service-wide one when set,
+// otherwise the route's stored credential. Empty when neither exists.
+func (ms *Client) CallbackToken(ctx context.Context, serviceWide, route string) string {
+	if serviceWide != "" {
+		return serviceWide
+	}
+	values, err := ms.credentials.ResolveByName(ctx, route)
+	if err != nil {
+		return ""
+	}
+	return values[CredentialCallbackToken]
+}
+
 func (ms *Client) extractCredentials(ctx context.Context, headers map[string]string) (map[string]string, error) {
 	apiKey, hasKey := headers[constants.APIKeyHeaderName]
 	if hasKey {

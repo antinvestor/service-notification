@@ -9,6 +9,7 @@ import (
 	"connectrpc.com/connect/v2"
 	"github.com/antinvestor/service-notification/apps/default/service/events"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
+	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/antinvestor/service-notification/apps/default/tests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/workerpool"
@@ -140,6 +141,11 @@ func (s *RobustnessTestSuite) TestFailedStatusWithFallbackSpawnsChild() {
 			n.NotificationType = models.RouteTypeWhatsAppForm
 			n.RouteID = "route-wa"
 		})
+		// The SMS route the fallback goes to (without one the failure is final).
+		sms := &models.Route{Name: "sms", Mode: models.RouteModeTransmit, RouteType: models.RouteTypeSMSForm, Uri: "mem://sms-fb"}
+		sms.GenID(ctx)
+		sms.TenantID, sms.PartitionID = parent.TenantID, parent.PartitionID
+		require.NoError(t, resources.RouteRepo.Create(repository.SystemScope(ctx, "test"), sms))
 
 		fail := func(id string) {
 			extras := map[string]any{models.StatusExtraFallbackChannel: models.RouteTypeSMSForm, "error": "131026 not on whatsapp"}

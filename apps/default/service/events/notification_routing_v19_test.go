@@ -67,7 +67,7 @@ func (s *SaveOrderingSuite) Test_DeliveryEmitFailureIsRetried() {
 			n := profileNotification(ctx)
 			require.NoError(t, NewNotificationSave(ctx, &recordingEvents{}, repos.notifications, repos.statuses).Execute(ctx, n))
 			f := &failOn{name: NotificationOutQueueEvent, n: 1}
-			route := NewNotificationOutRoute(ctx, f, phoneProfiles(), repos.notifications, repos.routes)
+			route := NewNotificationOutRoute(ctx, f, phoneProfiles(), repos.notifications, repos.routes, repos.optOuts)
 			id := n.GetID()
 			require.Error(t, route.Execute(ctx, &id), "a failed delivery emit is redelivered")
 			require.NoError(t, route.Execute(ctx, &id))

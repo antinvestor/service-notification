@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"time"
 
 	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
 	"buf.build/gen/go/antinvestor/profile/connectrpc/go/v2/profile/v1/profilev1connect"
@@ -14,6 +15,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/integrations/africastalking/service/handlers"
 	"github.com/antinvestor/service-notification/apps/integrations/africastalking/service/queue"
 	"github.com/antinvestor/service-notification/pkg/events"
+	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/util"
@@ -61,7 +63,10 @@ func main() {
 	}
 
 	// Create handlers with injected dependencies
-	implementation := handlers.NewATServer(profileCli, notificationCli, africasTalkingCli)
+	senders := utility.NewSenderResolver(profileCli, time.Duration(cfg.SenderCacheTTLSeconds)*time.Second).
+		WithCreateLimit(cfg.SenderCreateLimitPerMinute)
+	implementation := handlers.NewATServer(profileCli, notificationCli, africasTalkingCli, senders)
+	implementation.CallbackToken = cfg.CallbackToken
 	messageHandler := queue.NewMessageToSend(eventsMan, profileCli, notificationCli, africasTalkingCli)
 
 	serviceOptions := []frame.Option{

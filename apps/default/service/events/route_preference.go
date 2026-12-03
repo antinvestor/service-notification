@@ -9,6 +9,7 @@ import (
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
+	"github.com/antinvestor/service-notification/apps/default/service/repository"
 )
 
 // ErrNoRouteMatched is returned when no route exists for any of the candidate channels.
@@ -122,8 +123,39 @@ func channelTypesForContacts(contacts []*profilev1.ContactObject) []string {
 
 // contactForChannel returns the first contact (in preference order) that can be reached on channel.
 func contactForChannel(contacts []*profilev1.ContactObject, channel string) *profilev1.ContactObject {
+	return contactForChannelAllowed(contacts, channel, nil)
+}
+
+// allowedChannels drops the channels contactID opted out of, keeping the order.
+func allowedChannels(channels []string, contactID string, optOuts repository.OptOuts) []string {
+	allowed := make([]string, 0, len(channels))
+	for _, ch := range channels {
+		if !optOuts.Has(contactID, ch) {
+			allowed = append(allowed, ch)
+		}
+	}
+	return allowed
+}
+
+// channelTypesForContactsAllowed is channelTypesForContacts without the channels each
+// contact opted out of: a phone opted out of WhatsApp still offers SMS.
+func channelTypesForContactsAllowed(contacts []*profilev1.ContactObject, optOuts repository.OptOuts) []string {
+	var channels []string
 	for _, c := range contacts {
-		if slices.Contains(channelTypesForContact(c.GetType()), channel) {
+		for _, ch := range allowedChannels(channelTypesForContact(c.GetType()), c.GetId(), optOuts) {
+			if ch == models.RouteTypeAny || slices.Contains(channels, ch) {
+				continue
+			}
+			channels = append(channels, ch)
+		}
+	}
+	return channels
+}
+
+// contactForChannelAllowed is contactForChannel skipping contacts opted out of channel.
+func contactForChannelAllowed(contacts []*profilev1.ContactObject, channel string, optOuts repository.OptOuts) *profilev1.ContactObject {
+	for _, c := range contacts {
+		if !optOuts.Has(c.GetId(), channel) && slices.Contains(channelTypesForContact(c.GetType()), channel) {
 			return c
 		}
 	}

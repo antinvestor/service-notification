@@ -24,7 +24,7 @@ func Migrate(ctx context.Context, dbManager datastore.Manager, migrationPath str
 	if err := dbManager.Migrate(ctx, dbPool, migrationPath,
 		&models.Route{}, &models.Language{}, &models.Template{},
 		&models.TemplateData{}, &models.Notification{}, &models.NotificationStatus{},
-		&models.EmailLayout{}); err != nil {
+		&models.EmailLayout{}, &models.ContactOptOut{}); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 
@@ -61,6 +61,7 @@ func addNotificationColumns(ctx context.Context, dbPool pool.Pool) error {
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_attempts bigint NOT NULL DEFAULT 0",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_claimed boolean NOT NULL DEFAULT false",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS attachments_trusted boolean NOT NULL DEFAULT false",
+			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS opt_out_exempt boolean NOT NULL DEFAULT false",
 		} {
 			if err := tx.Exec(stmt).Error; err != nil {
 				return fmt.Errorf("adding notification columns: %w", err)

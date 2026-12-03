@@ -83,6 +83,9 @@ func (r *Resolver) ResolveByName(ctx context.Context, name string) (map[string]s
 	if values, ok := r.cached(name); ok {
 		return values, nil
 	}
+	if r.settingsCli == nil {
+		return nil, fmt.Errorf("credentials for connection %q: no settings service", name)
+	}
 
 	resp, err := r.settingsCli.Get(ctx, &settingsv1.GetRequest{
 		Key: &settingsv1.Setting{

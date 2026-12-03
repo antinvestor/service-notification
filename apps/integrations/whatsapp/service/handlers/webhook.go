@@ -4,8 +4,10 @@ package handlers
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -16,7 +18,6 @@ import (
 	"connectrpc.com/connect/v2"
 	"github.com/antinvestor/service-notification/apps/integrations/whatsapp/config"
 	"github.com/antinvestor/service-notification/apps/integrations/whatsapp/service/client"
-	"github.com/antinvestor/service-notification/pkg/apperrors"
 	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/util"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -28,15 +29,26 @@ const (
 	maxWebhookBody  = 4 << 20
 )
 
+// errMalformedItem marks a webhook item that can never be processed; it is skipped,
+// not redelivered.
+var errMalformedItem = errors.New("malformed webhook item")
+
 // WebhookServer handles Meta webhook traffic for every connection routed to this service.
 type WebhookServer struct {
 	cfg             *config.WhatsAppConfig
 	notificationCli notificationv1connect.NotificationServiceClient
 	whatsAppCli     *client.Client
+	senders         *utility.SenderResolver
+	// receiveRoutes maps the app's phone number ids to their receive routes.
+	receiveRoutes map[string]string
 }
 
-func NewWebhookServer(cfg *config.WhatsAppConfig, notificationCli notificationv1connect.NotificationServiceClient, whatsAppCli *client.Client) *WebhookServer {
-	return &WebhookServer{cfg: cfg, notificationCli: notificationCli, whatsAppCli: whatsAppCli}
+// NewWebhookServer wires the webhook. senders resolves an inbound sender's number to a
+// profile contact, so the number itself never leaves this service.
+func NewWebhookServer(cfg *config.WhatsAppConfig, notificationCli notificationv1connect.NotificationServiceClient,
+	whatsAppCli *client.Client, senders *utility.SenderResolver) *WebhookServer {
+	return &WebhookServer{cfg: cfg, notificationCli: notificationCli, whatsAppCli: whatsAppCli, senders: senders,
+		receiveRoutes: config.ParsePairs(cfg.ReceiveRoutes)}
 }
 
 // NewRouterV1 mounts the webhook at the same path shape the other integrations use, so a
@@ -46,6 +58,18 @@ func (ws *WebhookServer) NewRouterV1() *http.ServeMux {
 	mux.HandleFunc("GET /receive/notification/{routeID}", ws.Verify)
 	mux.HandleFunc("POST /receive/notification/{routeID}", ws.Receive)
 	return mux
+}
+
+// receiveRoute is the receive route of a message to phoneNumberID: the number's route
+// from WHATSAPP_RECEIVE_ROUTES (all of the app's numbers share its one webhook), or,
+// when no map is configured, the webhook URL's route. known is false for a number the
+// map does not list.
+func (ws *WebhookServer) receiveRoute(urlRoute, phoneNumberID string) (route string, known bool) {
+	if len(ws.receiveRoutes) == 0 {
+		return urlRoute, true
+	}
+	route, known = ws.receiveRoutes[phoneNumberID]
+	return route, known
 }
 
 func (ws *WebhookServer) writeError(ctx context.Context, w http.ResponseWriter, err error, code int) {
@@ -89,7 +113,8 @@ func (ws *WebhookServer) Verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if query.Get("hub.mode") != "subscribe" || query.Get("hub.verify_token") != verifyToken {
+	if query.Get("hub.mode") != "subscribe" ||
+		subtle.ConstantTimeCompare([]byte(query.Get("hub.verify_token")), []byte(verifyToken)) != 1 {
 		ws.writeError(ctx, w, errors.New("webhook verification failed"), http.StatusForbidden)
 		return
 	}
@@ -99,8 +124,11 @@ func (ws *WebhookServer) Verify(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(query.Get("hub.challenge")))
 }
 
-// Receive ingests one webhook delivery. Individual message or status failures are logged
-// and do not fail the request; Meta retries the whole payload otherwise.
+// Receive ingests one webhook delivery. A malformed item (no sender or id, a sender
+// profile cannot hold) is logged and skipped. A transient failure (profile or the
+// notification service unavailable) answers 503 after the rest of the batch is
+// processed, so Meta redelivers the payload; inbound ids are derived from the wamid,
+// so items already forwarded are deduplicated by the notification service.
 func (ws *WebhookServer) Receive(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	routeID := r.PathValue("routeID")
@@ -112,14 +140,17 @@ func (ws *WebhookServer) Receive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Every delivery must be signed. Without an app secret nothing can be
+	// verified, so nothing is accepted: 503 tells Meta to redeliver once the
+	// secret is configured, and an unsigned call never reaches a consumer.
 	appSecret, _ := ws.connectionSecrets(ctx, routeID)
-	if appSecret != "" {
-		if !client.VerifySignature(appSecret, body, r.Header.Get(client.SignatureHeader)) {
-			ws.writeError(ctx, w, errors.New("invalid webhook signature"), http.StatusUnauthorized)
-			return
-		}
-	} else {
-		log.Warn("no app secret configured, accepting unsigned webhook")
+	if appSecret == "" {
+		ws.writeError(ctx, w, errors.New("webhook app secret is not configured"), http.StatusServiceUnavailable)
+		return
+	}
+	if !client.VerifySignature(appSecret, body, r.Header.Get(client.SignatureHeader)) {
+		ws.writeError(ctx, w, errors.New("invalid webhook signature"), http.StatusUnauthorized)
+		return
 	}
 
 	var payload client.WebhookPayload
@@ -128,33 +159,50 @@ func (ws *WebhookServer) Receive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	messages, statuses, failures := 0, 0, 0
+	messages, statuses, failures, retries := 0, 0, 0, 0
+	record := func(handleErr error, kind, wamid string) {
+		if handleErr == nil {
+			return
+		}
+		failures++
+		entry := log.WithError(handleErr).WithField("wamid", wamid)
+		if !errors.Is(handleErr, errMalformedItem) && utility.IsTransient(handleErr) {
+			retries++
+			entry.Warn("could not process " + kind + ", asking Meta to redeliver")
+			return
+		}
+		entry.Error("could not process " + kind + ", skipping")
+	}
 	for _, entry := range payload.Entry {
 		for _, change := range entry.Changes {
 			value := change.Value
+			msgRoute, known := ws.receiveRoute(routeID, value.Metadata.PhoneNumberID)
 			for _, msg := range value.Messages {
 				messages++
-				if handleErr := ws.handleMessage(ctx, routeID, value, msg); handleErr != nil {
-					failures++
-					log.WithError(handleErr).WithField("wamid", msg.ID).Error("could not forward inbound message")
+				if !known {
+					log.WithField("phone_number_id", value.Metadata.PhoneNumberID).
+						Warn("inbound message to a phone number with no receive route, dropped")
+					continue
 				}
+				record(ws.handleMessage(ctx, msgRoute, value, msg), "inbound message", msg.ID)
 			}
 			for _, status := range value.Statuses {
 				statuses++
-				if handleErr := ws.handleStatus(ctx, routeID, status); handleErr != nil {
-					failures++
-					log.WithError(handleErr).WithField("wamid", status.ID).Error("could not apply delivery status")
-				}
+				record(ws.handleStatus(ctx, routeID, status), "delivery status", status.ID)
 			}
 		}
 	}
 
-	log.WithFields(map[string]any{"messages": messages, "statuses": statuses, "failures": failures}).
+	log.WithFields(map[string]any{"messages": messages, "statuses": statuses, "failures": failures, "retries": retries}).
 		Debug("webhook payload processed")
 
+	code := http.StatusOK
+	if retries > 0 {
+		code = http.StatusServiceUnavailable
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]int{"messages": messages, "statuses": statuses, "failures": failures})
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]int{"messages": messages, "statuses": statuses, "failures": failures, "retries": retries})
 }
 
 // contactName finds the display name Meta sent alongside the message, if any.
@@ -170,89 +218,99 @@ func contactName(contacts []client.Contact, waID string) string {
 	return ""
 }
 
-func (ws *WebhookServer) handleMessage(ctx context.Context, routeID string, value client.ChangeValue, msg client.Message) error {
-	if msg.From == "" || msg.ID == "" {
-		return apperrors.ErrMissingRequiredData.Extend("message has no sender or id")
-	}
+// Inbound payload keys: the metadata of an inbound WhatsApp message, persisted with the
+// notification (extras are not stored) for the consumer of the rx route.
+const (
+	PayloadWamid         = "wamid"
+	PayloadMessageType   = "message_type"
+	PayloadTimestamp     = "timestamp"
+	PayloadReplyPayload  = "reply_payload"
+	PayloadContextWamid  = "context_wamid"
+	PayloadProfileName   = "profile_name"
+	PayloadPhoneNumberID = "phone_number_id"
+	PayloadMediaID       = "media_id"
+	PayloadMediaMimeType = "media_mime_type"
+	PayloadMediaFilename = "media_filename"
+	PayloadLatitude      = "latitude"
+	PayloadLongitude     = "longitude"
+	PayloadErrors        = "errors"
+)
 
-	extraData := map[string]any{
-		"wamid":           msg.ID,
-		"timestamp":       msg.Timestamp,
-		"message_type":    msg.Type,
-		"wa_id":           msg.From,
-		"phone_number_id": value.Metadata.PhoneNumberID,
+// inboundPayload is the notification payload of an inbound message. It never holds the
+// sender's number.
+func inboundPayload(value client.ChangeValue, msg client.Message) map[string]any {
+	payload := map[string]any{
+		PayloadWamid:         msg.ID,
+		PayloadTimestamp:     msg.Timestamp,
+		PayloadMessageType:   msg.Type,
+		PayloadPhoneNumberID: value.Metadata.PhoneNumberID,
 	}
-	if msg.Context != nil {
-		extraData["context_wamid"] = msg.Context.ID
+	if name := contactName(value.Contacts, msg.From); name != "" {
+		payload[PayloadProfileName] = name
+	}
+	if msg.Context != nil && msg.Context.ID != "" {
+		payload[PayloadContextWamid] = msg.Context.ID
 	}
 	if media := msg.MediaRef(); media != nil {
-		extraData["media_id"] = media.ID
-		extraData["media_mime_type"] = media.MimeType
+		payload[PayloadMediaID] = media.ID
+		payload[PayloadMediaMimeType] = media.MimeType
 		if media.Filename != "" {
-			extraData["media_filename"] = media.Filename
+			payload[PayloadMediaFilename] = media.Filename
 		}
 	}
 	if reply := msg.ReplyPayload(); reply != "" {
-		extraData["reply_payload"] = reply
+		payload[PayloadReplyPayload] = reply
 	}
 	if msg.Location != nil {
-		extraData["latitude"] = msg.Location.Latitude
-		extraData["longitude"] = msg.Location.Longitude
+		payload[PayloadLatitude] = msg.Location.Latitude
+		payload[PayloadLongitude] = msg.Location.Longitude
 	}
-	for i, e := range msg.Errors {
-		extraData["error_"+strconv.Itoa(i)] = strconv.Itoa(e.Code) + " " + e.Title
+	if len(msg.Errors) > 0 {
+		errs := make([]any, 0, len(msg.Errors))
+		for _, e := range msg.Errors {
+			errs = append(errs, strconv.Itoa(e.Code)+" "+e.Title)
+		}
+		payload[PayloadErrors] = errs
+	}
+	return payload
+}
+
+func (ws *WebhookServer) handleMessage(ctx context.Context, routeID string, value client.ChangeValue, msg client.Message) error {
+	if msg.From == "" || msg.ID == "" {
+		return fmt.Errorf("%w: message has no sender or id", errMalformedItem)
 	}
 
-	extra, err := structpb.NewStruct(extraData)
+	sender, err := ws.senders.ResolveForRoute(ctx, routeID, "+"+client.NormaliseMSISDN(msg.From))
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve sender: %w", err)
+	}
+
+	payload, err := structpb.NewStruct(inboundPayload(value, msg))
+	if err != nil {
+		return fmt.Errorf("%w: %w", errMalformedItem, err)
 	}
 
 	notification := &notificationv1.Notification{
-		Id: utility.DeterministicID(providerTag, msg.ID),
-		Source: &commonv1.ContactLink{
-			Detail:      "+" + client.NormaliseMSISDN(msg.From),
-			ProfileName: contactName(value.Contacts, msg.From),
-		},
-		Recipient: &commonv1.ContactLink{Detail: "+" + client.NormaliseMSISDN(value.Metadata.DisplayPhoneNumber)},
-		Type:      channelWhatsApp,
-		Data:      msg.Body(),
-		RouteId:   routeID,
-		Extras:    extra,
+		Id:      utility.DeterministicID(providerTag, msg.ID),
+		Source:  sender.ContactLink(),
+		Type:    channelWhatsApp,
+		Data:    msg.Body(),
+		RouteId: routeID,
+		Payload: payload,
 	}
 
-	stream, err := ws.notificationCli.Receive(ctx, &notificationv1.ReceiveRequest{
-		Data: []*notificationv1.Notification{notification},
-	})
-	if err != nil {
-		return err
-	}
-	defer func() { _ = stream.Close() }()
-	var streamErr error
-	for {
-		_, err := stream.Receive()
-		if err != nil {
-			streamErr = err
-			break
-		}
-		// The acknowledgement carries nothing the provider needs.
-	}
-	if errors.Is(streamErr, io.EOF) {
-		streamErr = nil
-	}
-	return streamErr
+	return utility.ForwardInbound(ctx, ws.notificationCli, notification)
 }
 
 func (ws *WebhookServer) handleStatus(ctx context.Context, routeID string, status client.Status) error {
 	if status.ID == "" {
-		return apperrors.ErrMissingRequiredData.Extend("status has no message id")
+		return fmt.Errorf("%w: status has no message id", errMalformedItem)
 	}
 
 	extraData := map[string]any{
-		"route":        routeID,
-		"timestamp":    status.Timestamp,
-		"recipient_id": status.RecipientID,
-		"status":       status.Status,
+		"route":     routeID,
+		"timestamp": status.Timestamp,
+		"status":    status.Status,
 	}
 	if status.Conversation != nil {
 		extraData["conversation_id"] = status.Conversation.ID
@@ -290,7 +348,7 @@ func (ws *WebhookServer) handleStatus(ctx context.Context, routeID string, statu
 
 	extra, err := structpb.NewStruct(extraData)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errMalformedItem, err)
 	}
 
 	_, err = ws.notificationCli.StatusUpdate(ctx, &commonv1.StatusUpdateRequest{
