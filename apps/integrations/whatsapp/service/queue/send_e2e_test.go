@@ -101,6 +101,15 @@ func TestSendToUnlinkedContactEndToEnd(t *testing.T) {
 				require.Equal(t, "stawi_job_matches", tmpl["name"])
 				require.Equal(t, "sw", tmpl["language"].(map[string]any)["code"])
 			}},
+		{name: "english-only template for a swahili contact", lang: "sw",
+			payload: map[string]any{"count": "4"},
+			extras:  map[string]any{client.ExtraKeyTemplate: `{"name":"stawi_job_matches","language":"en","languages":{"en":"en"},"params":["count"]}`},
+			check: func(t *testing.T, body map[string]any) {
+				require.Equal(t, "template", body["type"])
+				tmpl := body["template"].(map[string]any)
+				require.Equal(t, "stawi_job_matches", tmpl["name"])
+				require.Equal(t, "en", tmpl["language"].(map[string]any)["code"])
+			}},
 	}
 
 	for _, tt := range tests {

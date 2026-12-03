@@ -186,9 +186,10 @@ func (s *LaneTestSuite) TestStatusUpdateNormalisesReportedState() {
 	})
 }
 
-// The data migration names the Meta authentication template on the contact
+// The data migrations name the Meta authentication template on the contact
 // verification template, so sign-in codes reach a phone outside WhatsApp's 24-hour
-// window: the code in the body and the copy-code button, English and Swahili.
+// window: the code in the body and the copy-code button, in English only (20261204
+// narrows the English-and-Swahili seed of 20261203).
 func (s *LaneTestSuite) TestVerificationTemplateNamesTheWhatsAppAuthenticationTemplate() {
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
 		_, ctx, res := s.CreateService(t, dep)
@@ -197,7 +198,8 @@ func (s *LaneTestSuite) TestVerificationTemplateNamesTheWhatsAppAuthenticationTe
 		wa, ok := tmpl.Extra["whatsapp"].(map[string]any)
 		require.True(t, ok, "extra.whatsapp: %v", tmpl.Extra)
 		require.Equal(t, "stawi_login_code", wa["name"])
-		require.Equal(t, map[string]any{"en": "en", "sw": "sw"}, wa["languages"])
+		require.Equal(t, "en", wa["language"])
+		require.Equal(t, map[string]any{"en": "en"}, wa["languages"])
 		require.Equal(t, []any{"code"}, wa["params"])
 		require.Equal(t, []any{"code"}, wa["button_params"])
 	})
