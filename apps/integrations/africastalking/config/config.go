@@ -23,4 +23,8 @@ type AfricasTalkingConfig struct {
 	QueueATDequeueURI  string `envDefault:"mem://africastalking.natifications.de.queue" env:"QUEUE_NOTIFICATION_AFRICASTALKING_DEQUEUE_URI"`
 
 	ATServerURL string `envDefault:"https://api.africastalking.com/version1/messaging/bulk" env:"AT_SERVER_URL"`
+
+	// SenderCacheTTLSeconds is how long an incoming sender's number -> profile contact
+	// resolution is reused before profile is asked again.
+	SenderCacheTTLSeconds int `envDefault:"120" env:"SENDER_CONTACT_CACHE_TTL_SECONDS"`
 }

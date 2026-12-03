@@ -34,4 +34,8 @@ type WhatsAppConfig struct {
 	VerifyToken string `envDefault:"" env:"WHATSAPP_VERIFY_TOKEN"`
 
 	RequestTimeoutSeconds int `envDefault:"30" env:"WHATSAPP_REQUEST_TIMEOUT_SECONDS"`
+
+	// SenderCacheTTLSeconds is how long an inbound sender's number -> profile contact
+	// resolution is reused before profile is asked again.
+	SenderCacheTTLSeconds int `envDefault:"120" env:"SENDER_CONTACT_CACHE_TTL_SECONDS"`
 }

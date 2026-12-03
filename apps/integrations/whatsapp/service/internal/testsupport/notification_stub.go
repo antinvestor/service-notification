@@ -26,10 +26,17 @@ type NotificationStub struct {
 	Statuses []*commonv1.StatusUpdateRequest
 	// UnknownExternalIDs makes StatusUpdate answer NotFound for these external ids.
 	UnknownExternalIDs map[string]bool
+	// ReceiveErr, when set, is returned by Receive instead of recording.
+	ReceiveErr error
 }
 
 func (s *NotificationStub) Receive(_ context.Context, req *notificationv1.ReceiveRequest, stream notificationv1connect.NotificationServiceReceiveServerStream) error {
 	s.mu.Lock()
+	if s.ReceiveErr != nil {
+		err := s.ReceiveErr
+		s.mu.Unlock()
+		return err
+	}
 	s.Received = append(s.Received, req.GetData()...)
 	s.mu.Unlock()
 
@@ -50,6 +57,13 @@ func (s *NotificationStub) StatusUpdate(_ context.Context, req *commonv1.StatusU
 	return &commonv1.StatusUpdateResponse{Data: &commonv1.StatusResponse{
 		Id: req.GetId(), ExternalId: req.GetExternalId(), State: req.GetState(), Status: req.GetStatus(),
 	}}, nil
+}
+
+// SetReceiveErr changes the error Receive answers with (nil to accept again).
+func (s *NotificationStub) SetReceiveErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ReceiveErr = err
 }
 
 // Snapshot returns copies of the recorded calls.
