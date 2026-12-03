@@ -253,6 +253,12 @@ func (s *WhatsAppE2ESuite) setupWith(t *testing.T, dep *definition.DependencyOpt
 	rxTopic, txTopic := "mem://wa-rx-"+suffix, "mem://wa-tx-"+suffix
 	env.rxRoute = addRoute(models.RouteModeReceive, rxTopic)
 	env.txRoute = addRoute(models.RouteModeTransmit, txTopic)
+	// The SMS route WhatsApp failures fall back to (an SMS provider is deployed).
+	smsRoute := &models.Route{Name: "sms tx", Mode: models.RouteModeTransmit, RouteType: models.RouteTypeSMSForm,
+		Uri: "mem://sms-tx-" + suffix}
+	smsRoute.GenID(ctx)
+	smsRoute.TenantID, smsRoute.PartitionID = opts.routeTenant, opts.routePartition
+	require.NoError(t, res.RouteRepo.Create(repository.SystemScope(ctx, "e2e routes"), smsRoute))
 
 	// The core's Connect API; every call carries the integration's internal claims.
 	coreMux := http.NewServeMux()
@@ -568,5 +574,41 @@ func (s *WhatsAppE2ESuite) Test_KeywordsAcrossPartitions() {
 		optOuts, err = env.res.OptOutRepo.OptedOut(env.ctx, contactID)
 		require.NoError(t, err)
 		require.False(t, optOuts.Has(contactID, "whatsapp"))
+	})
+}
+
+// With no SMS provider (no SMS route), a number that is not on WhatsApp cannot be
+// reached at all: the send fails once, finally, with delivery_error
+// recipient_unreachable, and no fallback is created or retried. A sign-in flow reading
+// the status can tell the person to use an email address or a WhatsApp number.
+func (s *WhatsAppE2ESuite) Test_NotOnWhatsAppWithoutSMSFailsClearly() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		env := s.setup(t, dep)
+		system := repository.SystemScope(env.ctx, "test: no sms provider")
+		smsRoutes, err := env.res.RouteRepo.GetByModeTypeAndPartitionID(system, models.RouteModeTransmit, models.RouteTypeSMSForm, e2ePartitionID)
+		require.NoError(t, err)
+		for _, r := range smsRoutes {
+			if r.RouteType == models.RouteTypeSMSForm {
+				require.NoError(t, env.res.RouteRepo.Delete(system, r.GetID()))
+			}
+		}
+
+		const number = "254722000009"
+		env.graph.mu.Lock()
+		env.graph.notOnWhatsApp[number] = true
+		env.graph.mu.Unlock()
+		env.postWebhook(t, inboundText(number, "wamid.IN-NOSMS", "hi"))
+		in := env.waitInbound(t, "wamid.IN-NOSMS")
+
+		id := env.send(t, &notificationv1.Notification{
+			Recipient: &commonv1.ContactLink{ContactId: in.GetSource().GetContactId()}, Type: "whatsapp", Data: "Your code is 1234",
+		})
+		require.Eventually(t, func() bool {
+			st := env.status(t, id)
+			return st != nil && commonv1.STATUS(st.Status) == commonv1.STATUS_FAILED &&
+				st.Extra.GetString(events.StatusExtraDeliveryError) == events.DeliveryErrorUnreachable
+		}, e2eWait, e2eTick, "the failure names why: %v", env.status(t, id))
+		require.Never(t, func() bool { return findChildOf(t, env, id) != nil }, time.Second, e2eTick,
+			"no fallback without a route to carry it")
 	})
 }

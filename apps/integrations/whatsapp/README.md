@@ -134,6 +134,27 @@ complete text fallback (numbered options).
    `route_type=whatsapp`) whose queue your consumer application reads. Statuses arrive
    on the same webhook and resolve by the message id regardless of the route.
 
+## Sign-in codes and deployments without SMS
+
+Outside WhatsApp's 24-hour window only an approved template is delivered, so the
+sign-in code needs a Meta **authentication** template (e.g. `stawi_login_code`, English
+and Swahili, with a copy-code button). Put it on the contact verification template's
+`extra.whatsapp`:
+
+```json
+{"name": "stawi_login_code", "languages": {"en": "en", "sw": "sw"}, "params": ["code"], "button_params": ["code"]}
+```
+
+`button_params` fills dynamic URL / copy-code buttons in order (button index 0, 1, ...).
+
+When WhatsApp cannot deliver (the number is not on WhatsApp, 131026, or no template
+outside the window, 131047) the integration asks for an SMS fallback. If the deployment has
+no SMS route for the notification (no SMS provider), the core does **not** create a
+fallback: the send's failed status gets `delivery_error=recipient_unreachable` and
+`fallback_unavailable=sms`, it is logged at warning level, and nothing is retried. A
+caller reading the status (`Status` RPC) can tell the person to use an email address or a
+number that is on WhatsApp.
+
 ## Several numbers in one Meta app
 
 One Meta app (one app secret, one access token, one WhatsApp Business Account) can hold

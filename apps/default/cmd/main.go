@@ -179,7 +179,8 @@ func main() {
 		frame.WithRegisterEvents(
 			events2.NewNotificationSave(ctx, evtsMan, notificationRepo, notificationStatusRepo,
 				events2.WithRoutingLease(cfg.RoutingClaimTimeout)),
-			events2.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
+			events2.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo).
+				WithFallbackRoutes(routeRepo, cfg.PriorityRoutePartitionID),
 			events2.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
 			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, optOutRepo).

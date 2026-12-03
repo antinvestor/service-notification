@@ -165,7 +165,8 @@ func (bs *BaseTestSuite) createService(
 	// Register event handlers with proper dependencies (same as main.go lines 92-98)
 	svc.Init(ctx, append(evtsMan.Options(), frame.WithRegisterEvents(
 		events.NewNotificationSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
-		events.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
+		events.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo).
+			WithFallbackRoutes(routeRepo, ""),
 		events.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 		events.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
 		events.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, optOutRepo),

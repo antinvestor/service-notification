@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,6 +57,10 @@ type TemplateDefinition struct {
 	Params []string `json:"params"`
 	// HeaderParams lists payload keys for header text placeholders, if the template has any.
 	HeaderParams []string `json:"header_params"`
+	// ButtonParams lists, in button order, the payload key filling each dynamic URL or
+	// copy-code button. An authentication template's copy-code button needs the code
+	// here (e.g. ["code"]) as well as in Params.
+	ButtonParams []string `json:"button_params"`
 }
 
 // SendResult is the provider acknowledgement of an accepted message.
@@ -231,6 +236,15 @@ func templateMessage(to string, def TemplateDefinition, notification *notificati
 			return nil, err
 		}
 		components = append(components, map[string]any{"type": "body", "parameters": params})
+	}
+	for i, key := range def.ButtonParams {
+		params, err := textParameters([]string{key}, payload)
+		if err != nil {
+			return nil, err
+		}
+		components = append(components, map[string]any{
+			"type": "button", "sub_type": "url", "index": strconv.Itoa(i), "parameters": params,
+		})
 	}
 
 	template := map[string]any{

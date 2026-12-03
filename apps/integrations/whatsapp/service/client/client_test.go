@@ -432,3 +432,30 @@ func TestParsePairs(t *testing.T) {
 	require.Equal(t, map[string]string{"a": "1", "b": "2"}, config.ParsePairs(" a=1, b = 2 ,,c=, =3,d"))
 	require.Empty(t, config.ParsePairs(""))
 }
+
+// An authentication template (the sign-in code) fills its copy-code button with the
+// code, as Meta requires.
+func TestSendAuthenticationTemplateFillsTheButton(t *testing.T) {
+	t.Parallel()
+
+	graph := &graphStub{status: http.StatusOK, body: acceptedResponse}
+	cli := newTestClient(t, graph)
+	payload, _ := structpb.NewStruct(map[string]any{"code": "731905"})
+	extras, _ := structpb.NewStruct(map[string]any{
+		ExtraKeyTemplate: `{"name":"stawi_login_code","languages":{"en":"en","sw":"sw"},"params":["code"],"button_params":["code"]}`,
+	})
+	_, err := cli.Send(context.Background(), headersFor("route-wa"), &notificationv1.Notification{
+		Id: "otp-1", Recipient: &commonv1.ContactLink{Detail: "254712345678"}, Payload: payload, Extras: extras,
+		Language: "sw", Data: "731905",
+	})
+	require.NoError(t, err)
+	tmpl := graph.last(t).body["template"].(map[string]any)
+	require.Equal(t, "sw", tmpl["language"].(map[string]any)["code"])
+	components := tmpl["components"].([]any)
+	require.Len(t, components, 2)
+	button := components[1].(map[string]any)
+	require.Equal(t, "button", button["type"])
+	require.Equal(t, "url", button["sub_type"])
+	require.Equal(t, "0", button["index"])
+	require.Equal(t, "731905", button["parameters"].([]any)[0].(map[string]any)["text"])
+}
