@@ -86,9 +86,9 @@ func (r *SenderResolver) Resolve(ctx context.Context, number string) (SenderCont
 	created, err := r.profileCli.CreateContact(ctx, &profilev1.CreateContactRequest{Contact: number})
 	if err != nil {
 		if connect.CodeOf(err) == connect.CodeInvalidArgument {
-			return SenderContact{}, fmt.Errorf("%w: %w", ErrInvalidSender, err)
+			return SenderContact{}, fmt.Errorf("%w: profile rejected it", ErrInvalidSender)
 		}
-		return SenderContact{}, fmt.Errorf("create sender contact: %w", err)
+		return SenderContact{}, sanitised("create sender contact", err)
 	}
 	sender := SenderContact{ContactID: created.GetData().GetId()}
 	if sender.ContactID == "" {
@@ -106,13 +106,19 @@ func (r *SenderResolver) Resolve(ctx context.Context, number string) (SenderCont
 	case connect.CodeOf(err) == connect.CodeNotFound:
 		// Just created: treat as not linked.
 	default:
-		return SenderContact{}, fmt.Errorf("look up sender profile: %w", err)
+		return SenderContact{}, sanitised("look up sender profile", err)
 	}
 
 	if setErr := r.cache.Set(ctx, key, sender, r.ttl); setErr != nil {
 		util.Log(ctx).WithError(setErr).Debug("could not cache resolved sender")
 	}
 	return sender, nil
+}
+
+// sanitised keeps only the code of a profile error: its message may echo the number.
+func sanitised(op string, err error) error {
+	code := connect.CodeOf(err)
+	return connect.NewError(code, fmt.Sprintf("%s failed (%s)", op, code))
 }
 
 func senderCacheKey(number string) string {
