@@ -17,6 +17,9 @@ type NotificationRepository interface {
 	datastore.BaseRepository[*models.Notification]
 	GetByIDList(ctx context.Context, id ...string) ([]*models.Notification, error)
 	GetByExternalID(ctx context.Context, externalID string) (*models.Notification, error)
+	// FirstReplyID is the id of the first (lowest id) outbound notification of
+	// partitionID that replies to parentID, or "" when there is none.
+	FirstReplyID(ctx context.Context, parentID, partitionID string) (string, error)
 
 	// ClaimRouting claims a released, not yet routed notification for routing. It
 	// succeeds when routing was never claimed, or the last claim is older than
@@ -232,4 +235,18 @@ func RoutingStuckQuery(db *gorm.DB, now time.Time, staleAfter, maxAge time.Durat
 		Where("(routing_claimed_at IS NULL OR routing_claimed_at < ?)", stale).
 		Where(deliveryNotStartedClause, deliveryStartedStatuses, StepRoutedForQueue).
 		Order("released_at ASC").Limit(limit)
+}
+
+func (repo *notificationRepository) FirstReplyID(ctx context.Context, parentID, partitionID string) (string, error) {
+	var ids []string
+	err := repo.Pool().DB(SystemScope(ctx, "first reply to an inbound message"), false).Model(&models.Notification{}).
+		Where("parent_id = ? AND partition_id = ? AND out_bound", parentID, partitionID).
+		Order("id ASC").Limit(1).Pluck("id", &ids).Error
+	if err != nil {
+		return "", fmt.Errorf("first reply to %s: %w", parentID, err)
+	}
+	if len(ids) == 0 {
+		return "", nil
+	}
+	return ids[0], nil
 }

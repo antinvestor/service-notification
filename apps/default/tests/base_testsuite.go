@@ -200,7 +200,7 @@ func (bs *BaseTestSuite) createService(
 		business.WithStaffChecker(authz.NewStaffChecker(svc.SecurityManager().GetAuthorizer(ctx))),
 		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
 		business.WithPriorityTemplates(cfg.PriorityTemplates...),
-		business.WithOptOuts(optOutRepo),
+		business.WithOptOuts(optOutRepo, cfg.InboundProviderServices...),
 	)
 
 	// Package all resources for easy reuse

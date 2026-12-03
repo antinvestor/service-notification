@@ -208,8 +208,9 @@ func serveConnect(t *testing.T, mux *http.ServeMux) string {
 func (s *WhatsAppE2ESuite) setup(t *testing.T, dep *definition.DependencyOption) *e2eEnv {
 	svc, ctx, res := s.CreateService(t, dep)
 
+	// The WhatsApp integration's service account: only it may record STOP/START.
 	claims := &security.AuthenticationClaims{TenantID: e2eTenantID, PartitionID: e2ePartitionID,
-		Roles: []string{security.ConstantSystemInternalRole}}
+		ServiceName: "service_notification_whatsapp", Roles: []string{security.ConstantSystemInternalRole}}
 	claims.Subject = "integration-whatsapp"
 	ctx = claims.ClaimsToContext(ctx)
 

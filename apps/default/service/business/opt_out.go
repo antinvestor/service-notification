@@ -3,11 +3,14 @@ package business
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/antinvestor/service-notification/pkg/optout"
+	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/data"
+	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/util"
 )
 
@@ -20,8 +23,53 @@ const PayloadKeyOptOut = "opt_out"
 const PayloadKeyMessageType = "message_type"
 
 // WithOptOuts records inbound STOP/START keywords as platform-wide channel opt-outs.
-func WithOptOuts(repo repository.OptOutRepository) Option {
-	return func(nb *notificationBusiness) { nb.optOuts = repo }
+// providers are the service accounts (service_name claim or client id) of the
+// provider integrations: only their inbound messages may change an opt-out.
+func WithOptOuts(repo repository.OptOutRepository, providers ...string) Option {
+	return func(nb *notificationBusiness) {
+		nb.optOuts = repo
+		nb.inboundProviders = map[string]struct{}{}
+		for _, p := range providers {
+			if p = strings.TrimSpace(p); p != "" {
+				nb.inboundProviders[p] = struct{}{}
+			}
+		}
+	}
+}
+
+// callerIsInboundProvider reports whether the caller is a provider integration's
+// internal service account. A tenant user or another service with notification_send
+// can call Receive too, and must not opt arbitrary contacts out or in.
+func (nb *notificationBusiness) callerIsInboundProvider(ctx context.Context) bool {
+	claims := security.ClaimsFromContext(ctx)
+	if claims == nil || !claims.IsInternalSystem() {
+		return false
+	}
+	for _, id := range []string{claims.GetServiceName(), claims.Subject} {
+		if _, ok := nb.inboundProviders[strings.TrimSpace(id)]; ok && id != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// keywordRoute reports whether the inbound message names a live receive route of its
+// own channel that the caller can see (the route lookup runs in the caller's tenancy).
+func (nb *notificationBusiness) keywordRoute(ctx context.Context, n *models.Notification) (bool, error) {
+	if n.RouteID == "" || nb.routeRepo == nil {
+		return false, nil
+	}
+	route, err := nb.routeRepo.GetByID(ctx, n.RouteID)
+	if err != nil {
+		if data.ErrorIsNoRows(err) || frame.ErrorIsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("look up the inbound route: %w", err)
+	}
+	if route.DeletedAt.Valid || (route.Mode != models.RouteModeReceive && route.Mode != models.RouteModeTransceive) {
+		return false, nil
+	}
+	return route.RouteType == n.NotificationType, nil
 }
 
 // optOutChannels are the channels an inbound keyword opts out of.
@@ -41,6 +89,18 @@ func (nb *notificationBusiness) applyOptOutKeyword(ctx context.Context, n *model
 	}
 	action := optout.Classify(n.Message)
 	if action == optout.None {
+		return nil
+	}
+	// Only a provider integration, for a message that arrived on one of its receive
+	// routes, speaks for the contact.
+	if !nb.callerIsInboundProvider(ctx) {
+		util.Log(ctx).WithField("notification_id", n.GetID()).Info("opt-out keyword ignored: caller is not a provider integration")
+		return nil
+	}
+	if ok, err := nb.keywordRoute(ctx, n); err != nil {
+		return err
+	} else if !ok {
+		util.Log(ctx).WithField("notification_id", n.GetID()).Info("opt-out keyword ignored: no live receive route of the channel")
 		return nil
 	}
 	// A provider redelivery of a message already stored is not applied again: a STOP

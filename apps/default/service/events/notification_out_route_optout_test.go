@@ -7,6 +7,7 @@ import (
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
+	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/rs/xid"
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,8 @@ type optOutCase struct {
 	optOutAge time.Duration
 	// parent, when set, is an inbound message the notification replies to.
 	parent *replyParent
+	// exempt marks a send that ignores opt-outs (a sign-in code).
+	exempt bool
 
 	wantChannel string
 	wantContact string
@@ -39,6 +42,10 @@ type replyParent struct {
 	out     bool
 	// isStop makes the parent the message that recorded the opt-outs.
 	isStop bool
+	// foreignRoute: the message arrived on another partition's receive route.
+	foreignRoute bool
+	// answered: an earlier reply to the message exists (only one is let through).
+	answered bool
 }
 
 func (s *NotificationOutRouteTestSuite) Test_OptOutRouting() {
@@ -113,6 +120,18 @@ func (s *NotificationOutRouteTestSuite) Test_OptOutRouting() {
 			contactID: contactOf(addProfile("p21", phone("c21"))), sendType: "whatsapp", optOuts: [][2]string{{"c21", "whatsapp"}},
 			optOutAge: time.Hour, parent: &replyParent{sender: "c21", channel: "whatsapp", age: 2 * time.Hour},
 			wantOptOut: "whatsapp"},
+		{name: "reply: from a partition that does not own the inbound route is refused",
+			contactID: contactOf(addProfile("p22", phone("c22"))), sendType: "whatsapp", optOuts: [][2]string{{"c22", "whatsapp"}},
+			parent: &replyParent{sender: "c22", channel: "whatsapp", age: time.Minute, isStop: true, foreignRoute: true}, wantOptOut: "whatsapp"},
+		{name: "reply: only one reply per message is let through",
+			contactID: contactOf(addProfile("p23", phone("c23"))), sendType: "whatsapp", optOuts: [][2]string{{"c23", "whatsapp"}},
+			parent: &replyParent{sender: "c23", channel: "whatsapp", age: time.Minute, isStop: true, answered: true}, wantOptOut: "whatsapp"},
+		{name: "sign-in code reaches an opted-out contact on whatsapp",
+			contactID: contactOf(addProfile("p24", phone("c24"))), sendType: "whatsapp", optOuts: [][2]string{{"c24", "whatsapp"}, {"c24", "sms"}},
+			exempt: true, wantChannel: "whatsapp", wantContact: "c24"},
+		{name: "sign-in code reaches a fully opted-out profile",
+			profileID: addProfile("p25", phone("c25")), optOuts: [][2]string{{"c25", "whatsapp"}, {"c25", "sms"}},
+			exempt: true, wantChannel: "whatsapp", wantContact: "c25"},
 		{name: "profile with explicit route: opted-out contact is not used",
 			profileID: addProfile("p18", phone("c18")), routeWhatsApp: true, optOuts: [][2]string{{"c18", "whatsapp"}},
 			wantOptOut: "whatsapp"},
@@ -128,12 +147,22 @@ func (s *NotificationOutRouteTestSuite) Test_OptOutRouting() {
 		waRoute.GenID(ctx)
 		waRoute.TenantID, waRoute.PartitionID = seededTenantID, seededPartitionID
 		require.NoError(t, routeRepo.Create(ctx, waRoute))
+		// Receive routes the replied-to messages arrive on: the partition's own and
+		// another partition's.
+		rxRoute := &models.Route{Name: "wa rx", Mode: models.RouteModeReceive, RouteType: models.RouteTypeWhatsAppForm, Uri: "mem://wa-rx"}
+		rxRoute.GenID(ctx)
+		rxRoute.TenantID, rxRoute.PartitionID = seededTenantID, seededPartitionID
+		require.NoError(t, routeRepo.Create(ctx, rxRoute))
+		foreignRx := &models.Route{Name: "wa rx other", Mode: models.RouteModeReceive, RouteType: models.RouteTypeWhatsAppForm, Uri: "mem://wa-rx-2"}
+		foreignRx.GenID(ctx)
+		foreignRx.TenantID, foreignRx.PartitionID = "other-tenant", "other-partition"
+		require.NoError(t, routeRepo.Create(repository.SystemScope(ctx, "test"), foreignRx))
 		wantRoute := map[string]string{"whatsapp": waRoute.GetID(), "sms": seededSMSRouteID, "email": seededMailRouteID}
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				n := &models.Notification{RecipientProfileID: tt.profileID, RecipientContactID: tt.contactID,
-					NotificationType: tt.sendType, OutBound: true}
+					NotificationType: tt.sendType, OutBound: true, OptOutExempt: tt.exempt}
 				if tt.routeWhatsApp {
 					n.RouteID = waRoute.GetID()
 				}
@@ -143,8 +172,20 @@ func (s *NotificationOutRouteTestSuite) Test_OptOutRouting() {
 					// Created at id time: an xid from the past backdates the message.
 					parent.ID = xid.NewWithTime(time.Now().Add(-tt.parent.age)).String()
 					parent.TenantID, parent.PartitionID = "integration-tenant", "integration-partition"
+					parent.RouteID = rxRoute.GetID()
+					if tt.parent.foreignRoute {
+						parent.RouteID = foreignRx.GetID()
+					}
 					require.NoError(t, notificationRepo.Create(ctx, parent))
 					n.ParentID = parent.GetID()
+					if tt.parent.answered {
+						earlier := &models.Notification{ParentID: parent.GetID(), OutBound: true, NotificationType: "whatsapp",
+							RecipientContactID: tt.contactID, Message: "first reply"}
+						// The lowest id: an xid from before the reply.
+						earlier.ID = xid.NewWithTime(time.Now().Add(-time.Second)).String()
+						earlier.TenantID, earlier.PartitionID = seededTenantID, seededPartitionID
+						require.NoError(t, notificationRepo.Create(ctx, earlier))
+					}
 				}
 				for _, o := range tt.optOuts {
 					record := &models.ContactOptOut{ContactID: o[0], Channel: o[1], Keyword: "STOP", NotificationID: "inbound-x"}
@@ -204,6 +245,7 @@ func contactOf(profileID string) string {
 	return map[string]string{
 		"p7": "c7", "p8": "c8", "p9": "c9", "p10": "c10", "p11": "c11", "p12": "c12",
 		"p13": "c13", "p14": "c14", "p15": "c15", "p16": "c16", "p20": "c20", "p21": "c21",
+		"p22": "c22", "p23": "c23", "p24": "c24",
 	}[profileID]
 }
 

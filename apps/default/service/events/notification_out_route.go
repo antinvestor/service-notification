@@ -331,7 +331,8 @@ const StepOptOut = "opt_out"
 // that channel less than replyWindow ago.
 func (event *NotificationOutRoute) recipientOptOuts(ctx context.Context, n *models.Notification,
 	profileContacts []*profilev1.ContactObject) (repository.OptOuts, error) {
-	if event.optOutRepo == nil {
+	if event.optOutRepo == nil || n.OptOutExempt {
+		// A sign-in code (OptOutExempt) reaches the contact whatever they opted out of.
 		return repository.OptOuts{}, nil
 	}
 	ids := []string{n.RecipientContactID}
@@ -355,6 +356,23 @@ func (event *NotificationOutRoute) recipientOptOuts(ctx context.Context, n *mode
 	if parent.OutBound || parent.SenderContactID == "" || time.Since(parent.CreatedAt) >= replyWindow {
 		return optOuts, nil
 	}
+	// The reply must come from the partition that owns the route the message arrived
+	// on (the inbound notification itself is stored in the integration's partition),
+	// and only one reply per message is let through: the confirmation, not a stream.
+	ownsRoute, err := event.replyFromRoutePartition(ctx, parent, n)
+	if err != nil {
+		return nil, err
+	}
+	if !ownsRoute {
+		return optOuts, nil
+	}
+	first, err := event.notificationRepo.FirstReplyID(ctx, parent.GetID(), n.PartitionID)
+	if err != nil {
+		return nil, err
+	}
+	if first != "" && first != n.GetID() {
+		return optOuts, nil
+	}
 	// Only the opt-out message itself, or a message the contact chose to send after
 	// opting out, opens the window: replies to older messages stay blocked.
 	record := optOuts.Get(parent.SenderContactID, parent.NotificationType)
@@ -369,6 +387,25 @@ func (event *NotificationOutRoute) recipientOptOuts(ctx context.Context, n *mode
 	}
 	optOuts[parent.SenderContactID] = exempt
 	return optOuts, nil
+}
+
+// replyFromRoutePartition reports whether n is sent from the partition owning the
+// receive route parent arrived on.
+func (event *NotificationOutRoute) replyFromRoutePartition(ctx context.Context, parent, n *models.Notification) (bool, error) {
+	if parent.RouteID == "" || n.PartitionID == "" {
+		return false, nil
+	}
+	if parent.PartitionID == n.PartitionID {
+		return true, nil
+	}
+	route, err := event.routeRepo.GetByID(repository.SystemScope(ctx, "route of a replied-to message"), parent.RouteID)
+	if err != nil {
+		if data.ErrorIsNoRows(err) || frame.ErrorIsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read the replied-to message's route: %w", err)
+	}
+	return route.PartitionID == n.PartitionID, nil
 }
 
 // failOptedOut ends a send whose channel the recipient opted out of. There is no

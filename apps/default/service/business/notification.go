@@ -193,6 +193,8 @@ func (nb *notificationBusiness) templateName(ctx context.Context, templateID str
 }
 
 type notificationBusiness struct {
+	// inboundProviders are the provider integrations' service accounts (WithOptOuts).
+	inboundProviders       map[string]struct{}
 	routingClaimTimeout    time.Duration
 	staff                  staffChecker
 	sensitiveTemplates     map[string]struct{}
@@ -255,6 +257,10 @@ func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificat
 
 	if nb.usesPriorityLane(ctx, message.GetTemplate()) {
 		ctx = events.WithPriorityLane(ctx)
+		// A latency-critical template sent by an internal service (the sign-in code)
+		// reaches a contact even on a channel they opted out of: STOP must not lock
+		// anyone out of their account.
+		n.OptOutExempt = true
 	}
 
 	// The save handler writes the notification together with its initial status.

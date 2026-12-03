@@ -164,6 +164,11 @@ type Notification struct {
 	// "ics" calendar): an internal or service caller. Set by the server at Send only.
 	AttachmentsTrusted bool `gorm:"not null;default:false"`
 
+	// OptOutExempt records that the send ignores channel opt-outs: a latency-critical
+	// template (the sign-in code) sent by an internal service. Set by the server at
+	// Send only.
+	OptOutExempt bool `gorm:"not null;default:false"`
+
 	// Routing markers, written only by the server (never from client input).
 	// RoutingClaimedAt is when routing was last claimed (save, Release or sweeper), nil
 	// once a claim is given back; RoutingClaimed records that routing was ever claimed

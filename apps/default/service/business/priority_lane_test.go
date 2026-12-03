@@ -100,6 +100,9 @@ func (s *LaneTestSuite) TestQueueOutSelectsLaneByTemplate() {
 				require.Equal(t, commonv1.STATE_CREATED, got.GetState())
 				require.Equal(t, commonv1.STATUS_QUEUED, got.GetStatus())
 				require.Equal(t, models.InitialStatusID(n.GetID()), got.GetExtras().AsMap()["StatusID"])
+				// Only a service's sign-in code ignores the recipient's opt-outs: STOP
+				// must not lock anyone out of their account.
+				require.Equal(t, tc.wantPriority, n.OptOutExempt)
 			})
 		}
 	})

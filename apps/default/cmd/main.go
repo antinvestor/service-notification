@@ -146,7 +146,7 @@ func main() {
 		business.WithStaffChecker(authz.NewStaffChecker(sm.GetAuthorizer(ctx))),
 		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
 		business.WithPriorityTemplates(cfg.PriorityTemplates...),
-		business.WithOptOuts(optOutRepo),
+		business.WithOptOuts(optOutRepo, cfg.InboundProviderServices...),
 		business.WithRootTemplatePartition(cfg.RootTemplateTenantID, cfg.RootTemplatePartitionID),
 		business.WithRoutingClaimTimeout(cfg.RoutingClaimTimeout))
 
