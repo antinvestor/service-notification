@@ -189,7 +189,9 @@ func TestSendTemplateMissingParam(t *testing.T) {
 	require.Empty(t, graph.requests)
 }
 
-func TestSendTemplateLanguageFallsBackToNotification(t *testing.T) {
+// A template that declares no language is sent in en, never in the notification's
+// language: Meta rejects a template language it did not approve.
+func TestSendTemplateLanguageFallsBackToEnglish(t *testing.T) {
 	t.Parallel()
 
 	graph := &graphStub{status: http.StatusOK, body: acceptedResponse}
@@ -203,7 +205,7 @@ func TestSendTemplateLanguageFallsBackToNotification(t *testing.T) {
 	_, err := cli.Send(context.Background(), headersFor("route-wa"), n)
 	require.NoError(t, err)
 	tmpl := graph.last(t).body["template"].(map[string]any)
-	require.Equal(t, "sw", tmpl["language"].(map[string]any)["code"])
+	require.Equal(t, "en", tmpl["language"].(map[string]any)["code"])
 	require.Nil(t, tmpl["components"])
 }
 
@@ -347,7 +349,13 @@ func TestTemplateLanguageResolution(t *testing.T) {
 		{name: "unmapped language uses fixed language", def: TemplateDefinition{Languages: map[string]string{"sw": "sw"}, Language: "en_US"},
 			notification: "fr", want: "en_US"},
 		{name: "no map uses fixed language", def: TemplateDefinition{Language: "en_US"}, notification: "sw", want: "en_US"},
-		{name: "nothing configured uses notification language", def: TemplateDefinition{}, notification: "sw", want: "sw"},
+		{name: "nothing configured is en, never the notification language", def: TemplateDefinition{}, notification: "sw", want: "en"},
+		{name: "english-only map falls back to en for swahili", def: TemplateDefinition{Languages: map[string]string{"en": "en"}},
+			notification: "sw", want: "en"},
+		{name: "english-only definition sends swahili contacts en", def: TemplateDefinition{Languages: map[string]string{"en": "en"}, Language: "en"},
+			notification: "sw-KE", want: "en"},
+		{name: "english-only definition keeps en", def: TemplateDefinition{Languages: map[string]string{"en": "en"}, Language: "en"},
+			notification: "en", want: "en"},
 		{name: "nothing at all is en", def: TemplateDefinition{Languages: map[string]string{"sw": "sw"}}, want: "en"},
 		{name: "empty mapping is ignored", def: TemplateDefinition{Languages: map[string]string{"sw": " "}, Language: "en"},
 			notification: "sw", want: "en"},

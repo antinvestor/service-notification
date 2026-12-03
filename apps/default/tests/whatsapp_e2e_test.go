@@ -614,8 +614,8 @@ func (s *WhatsAppE2ESuite) Test_NotOnWhatsAppWithoutSMSFailsClearly() {
 }
 
 // A sign-in code to a phone contact goes out as the Meta authentication template
-// stawi_login_code (seeded on the contact verification template), in the person's
-// language, with the code in the body and in the copy-code button, so it is delivered
+// stawi_login_code (seeded on the contact verification template), in English even for
+// a Swahili-speaking person since only the en template is approved, with the code in the body and in the copy-code button, so it is delivered
 // outside the 24-hour window without any SMS provider.
 func (s *WhatsAppE2ESuite) Test_SignInCodeUsesAuthenticationTemplate() {
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
@@ -624,12 +624,12 @@ func (s *WhatsAppE2ESuite) Test_SignInCodeUsesAuthenticationTemplate() {
 		env.postWebhook(t, inboundText(number, "wamid.IN-OTP", "hi"))
 		in := env.waitInbound(t, "wamid.IN-OTP")
 
-		// The contact verification template as the 20261203 data migration leaves it
-		// (this package's database is built from the models, without the SQL seeds).
+		// The contact verification template as the 20261203 and 20261204 data migrations
+		// leave it (this package's database is built from the models, without the SQL seeds).
 		data, err := structpb.NewStruct(map[string]any{"text": "Your code is {{.code}}"})
 		require.NoError(t, err)
 		extra, err := structpb.NewStruct(map[string]any{"whatsapp": map[string]any{
-			"name": "stawi_login_code", "language": "en", "languages": map[string]any{"en": "en", "sw": "sw"},
+			"name": "stawi_login_code", "language": "en", "languages": map[string]any{"en": "en"},
 			"params": []any{"code"}, "button_params": []any{"code"}}})
 		require.NoError(t, err)
 		_, err = env.res.NotificationBusiness.TemplateSave(env.ctx, &notificationv1.TemplateSaveRequest{
@@ -655,7 +655,7 @@ func (s *WhatsAppE2ESuite) Test_SignInCodeUsesAuthenticationTemplate() {
 		require.Equal(t, "template", sent["type"])
 		tmpl := sent["template"].(map[string]any)
 		require.Equal(t, "stawi_login_code", tmpl["name"])
-		require.Equal(t, "sw", tmpl["language"].(map[string]any)["code"])
+		require.Equal(t, "en", tmpl["language"].(map[string]any)["code"], "Meta only approved the en template")
 		components := tmpl["components"].([]any)
 		require.Len(t, components, 2)
 		body, button := components[0].(map[string]any), components[1].(map[string]any)

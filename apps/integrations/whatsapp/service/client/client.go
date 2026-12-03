@@ -51,7 +51,9 @@ type TemplateDefinition struct {
 	// template was approved in, e.g. {"en":"en","sw":"sw"}.
 	Languages map[string]string `json:"languages"`
 	// Language is the fixed Meta language code used when Languages has no entry for the
-	// notification language (e.g. en_US). Falls back to the notification language.
+	// notification language (e.g. en_US). Falls back to en: a notification language
+	// the template does not declare is never requested from Meta, since Meta rejects a
+	// template language that was not approved.
 	Language string `json:"language"`
 	// Params lists payload keys, in the order of the template body placeholders {{1}}, {{2}}...
 	Params []string `json:"params"`
@@ -266,7 +268,9 @@ func templateMessage(to string, def TemplateDefinition, notification *notificati
 
 // languageFor resolves the Meta language code for a notification language:
 // languages[language] (exact, then case-insensitive, then the primary subtag, so
-// "sw-KE" finds "sw"), then the fixed language, then the notification language, then en.
+// "sw-KE" finds "sw"), then the fixed language, then en. The notification language
+// itself is never used unless the definition maps it: Meta only delivers a template
+// in a language it approved, so an undeclared language must not be requested.
 func (def TemplateDefinition) languageFor(notificationLanguage string) string {
 	notificationLanguage = strings.TrimSpace(notificationLanguage)
 	if notificationLanguage != "" && len(def.Languages) > 0 {
@@ -285,11 +289,8 @@ func (def TemplateDefinition) languageFor(notificationLanguage string) string {
 			}
 		}
 	}
-	if def.Language != "" {
-		return def.Language
-	}
-	if notificationLanguage != "" {
-		return notificationLanguage
+	if language := strings.TrimSpace(def.Language); language != "" {
+		return language
 	}
 	return defaultTemplateLang
 }
