@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
@@ -47,6 +48,55 @@ type SenderResolver struct {
 	profileCli SenderContactClient
 	cache      cache.Cache[string, SenderContact]
 	ttl        time.Duration
+
+	// createLimit bounds profile lookups (CreateContact) per route per minute, so a
+	// flood of messages from new numbers cannot flood profile with contacts.
+	createLimit int
+	mu          sync.Mutex
+	windows     map[string]*createWindow
+}
+
+type createWindow struct {
+	start time.Time
+	count int
+}
+
+// DefaultSenderCreateLimit is how many uncached senders a route resolves a minute.
+const DefaultSenderCreateLimit = 120
+
+// ErrSenderRateLimited is returned when a route resolves too many new senders in a
+// minute. It is transient: the provider redelivers later.
+var ErrSenderRateLimited = connect.NewError(connect.CodeResourceExhausted, "too many new senders on this route; try again later")
+
+// WithCreateLimit sets how many uncached senders a route may resolve a minute
+// (<= 0 keeps DefaultSenderCreateLimit).
+func (r *SenderResolver) WithCreateLimit(perMinute int) *SenderResolver {
+	if perMinute > 0 {
+		r.createLimit = perMinute
+	}
+	return r
+}
+
+// allowCreate counts one uncached resolution on route.
+func (r *SenderResolver) allowCreate(route string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.windows == nil {
+		r.windows = map[string]*createWindow{}
+	}
+	w := r.windows[route]
+	if w == nil || now.Sub(w.start) >= time.Minute {
+		if len(r.windows) > 10000 {
+			r.windows = map[string]*createWindow{} // bound the map; routes are few
+		}
+		w = &createWindow{start: now}
+		r.windows[route] = w
+	}
+	if w.count >= r.createLimit {
+		return false
+	}
+	w.count++
+	return true
 }
 
 // NewSenderResolver builds a resolver whose cache keeps entries for ttl
@@ -57,9 +107,10 @@ func NewSenderResolver(profileCli SenderContactClient, ttl time.Duration) *Sende
 		ttl = DefaultSenderCacheTTL
 	}
 	return &SenderResolver{
-		profileCli: profileCli,
-		cache:      cache.NewGenericCache[string, SenderContact](cache.NewInMemoryCache(), nil),
-		ttl:        ttl,
+		profileCli:  profileCli,
+		cache:       cache.NewGenericCache[string, SenderContact](cache.NewInMemoryCache(), nil),
+		ttl:         ttl,
+		createLimit: DefaultSenderCreateLimit,
 	}
 }
 
@@ -70,6 +121,12 @@ var ErrInvalidSender = errors.New("sender is not a valid contact")
 // E.164 phone number; a leading '+' is added when missing. Errors from the profile
 // service are returned wrapped; IsTransient tells whether a retry may succeed.
 func (r *SenderResolver) Resolve(ctx context.Context, number string) (SenderContact, error) {
+	return r.ResolveForRoute(ctx, "", number)
+}
+
+// ResolveForRoute is Resolve for a message that arrived on route: uncached senders
+// count against the route's per-minute limit (ErrSenderRateLimited beyond it).
+func (r *SenderResolver) ResolveForRoute(ctx context.Context, route, number string) (SenderContact, error) {
 	number = strings.TrimSpace(number)
 	if number == "" {
 		return SenderContact{}, ErrInvalidSender
@@ -83,6 +140,9 @@ func (r *SenderResolver) Resolve(ctx context.Context, number string) (SenderCont
 		return cached, nil
 	}
 
+	if !r.allowCreate(route, time.Now()) {
+		return SenderContact{}, ErrSenderRateLimited
+	}
 	created, err := r.profileCli.CreateContact(ctx, &profilev1.CreateContactRequest{Contact: number})
 	if err != nil {
 		if connect.CodeOf(err) == connect.CodeInvalidArgument {

@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,6 +20,8 @@ import (
 )
 
 type ATServer struct {
+	// CallbackToken is the service-wide callback secret (AFRICASTALKING_CALLBACK_TOKEN).
+	CallbackToken     string
 	ProfileCli        profilev1connect.ProfileServiceClient
 	NotificationCli   notificationv1connect.NotificationServiceClient
 	AfricasTalkingCli *client.Client
@@ -69,6 +72,19 @@ func (ps *ATServer) ReceiveNotification(rw http.ResponseWriter, req *http.Reques
 
 	if routeID == "" {
 		ps.writeError(ctx, rw, apperrors.ErrMissingRequiredData.Extend("route id is required"), http.StatusBadRequest)
+		return
+	}
+
+	// Africa's Talking does not sign callbacks, so the callback URL carries a secret.
+	// Without one configured nothing is accepted: an unauthenticated callback could
+	// create profile contacts, change opt-outs and fake delivery reports.
+	want := ps.AfricasTalkingCli.CallbackToken(ctx, ps.CallbackToken, routeID)
+	if want == "" {
+		ps.writeError(ctx, rw, apperrors.ErrMissingRequiredData.Extend("callback token is not configured"), http.StatusServiceUnavailable)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(req.URL.Query().Get("token")), []byte(want)) != 1 {
+		ps.writeError(ctx, rw, apperrors.ErrMissingRequiredData.Extend("invalid callback token"), http.StatusUnauthorized)
 		return
 	}
 
@@ -275,7 +291,7 @@ func (ps *ATServer) handleIncomingMessages(ctx context.Context, ip, routeID stri
 	log := util.Log(ctx).WithField("route_id", routeID)
 
 	// The sender travels as a profile contact; the number never leaves this service.
-	sender, err := ps.Senders.Resolve(ctx, from)
+	sender, err := ps.Senders.ResolveForRoute(ctx, routeID, from)
 	if err != nil {
 		if utility.IsTransient(err) {
 			// A non-2xx answer makes Africa's Talking redeliver; the inbound id is

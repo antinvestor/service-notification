@@ -57,7 +57,8 @@ func main() {
 
 	whatsAppCli := client.NewClient(&cfg, profileCli, settingsCli)
 
-	senders := utility.NewSenderResolver(profileCli, time.Duration(cfg.SenderCacheTTLSeconds)*time.Second)
+	senders := utility.NewSenderResolver(profileCli, time.Duration(cfg.SenderCacheTTLSeconds)*time.Second).
+		WithCreateLimit(cfg.SenderCreateLimitPerMinute)
 	webhook := handlers.NewWebhookServer(&cfg, notificationCli, whatsAppCli, senders)
 	messageHandler := queue.NewMessageToSend(eventsMan, whatsAppCli)
 

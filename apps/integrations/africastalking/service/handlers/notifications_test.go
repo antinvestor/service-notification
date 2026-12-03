@@ -24,9 +24,16 @@ import (
 
 type profileStub struct {
 	profilev1connect.UnimplementedProfileServiceHandler
-	mu     sync.Mutex
-	err    error
-	linked map[string]string
+	mu      sync.Mutex
+	err     error
+	linked  map[string]string
+	creates int
+}
+
+func (p *profileStub) createCalls() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.creates
 }
 
 func (p *profileStub) setErr(err error) {
@@ -38,6 +45,7 @@ func (p *profileStub) setErr(err error) {
 func (p *profileStub) CreateContact(_ context.Context, req *profilev1.CreateContactRequest) (*profilev1.CreateContactResponse, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.creates++
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -93,14 +101,22 @@ func newATServer(t *testing.T, profiles *profileStub, notifications *notificatio
 	atCli, err := client.NewClient(&config.AfricasTalkingConfig{}, profileCli, nil)
 	require.NoError(t, err)
 	server := NewATServer(profileCli, notificationCli, atCli, utility.NewSenderResolver(profileCli, time.Minute))
+	server.CallbackToken = testCallbackToken
 	srv := httptest.NewServer(server.NewRouterV1())
 	t.Cleanup(srv.Close)
 	return srv
 }
 
+const testCallbackToken = "at-callback-secret"
+
 func postJSON(t *testing.T, srv *httptest.Server, body string) int {
 	t.Helper()
-	resp, err := srv.Client().Post(srv.URL+"/receive/notification/route-sms-rx", "application/json", strings.NewReader(body))
+	return postJSONWithToken(t, srv, body, testCallbackToken)
+}
+
+func postJSONWithToken(t *testing.T, srv *httptest.Server, body, token string) int {
+	t.Helper()
+	resp, err := srv.Client().Post(srv.URL+"/receive/notification/route-sms-rx?token="+token, "application/json", strings.NewReader(body))
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 	return resp.StatusCode
@@ -160,4 +176,28 @@ func TestIncomingSMSSenderFailures(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, postJSON(t, srv, incomingSMS))
 	require.Len(t, notifications.snapshot(), 1)
+}
+
+// Africa's Talking does not sign callbacks: the callback URL carries a secret, and a
+// callback without the right one (or any callback when none is configured) is refused
+// before it can create contacts or change opt-outs.
+func TestCallbackTokenRequired(t *testing.T) {
+	t.Parallel()
+
+	profiles := &profileStub{}
+	notifications := &notificationStub{}
+	srv := newATServer(t, profiles, notifications)
+	require.Equal(t, http.StatusUnauthorized, postJSONWithToken(t, srv, incomingSMS, ""))
+	require.Equal(t, http.StatusUnauthorized, postJSONWithToken(t, srv, incomingSMS, "wrong"))
+	require.Empty(t, notifications.snapshot())
+	require.Zero(t, profiles.createCalls(), "no contact is created for an unauthenticated callback")
+
+	pc, pu := serve(t, func(s *connect.Server) { profilev1connect.RegisterProfileServiceHandler(s, profiles) })
+	profileCli := profilev1connect.NewProfileServiceClient(connect.NewClient(connecthttp.NewTransport(pc, pu)))
+	atCli, err := client.NewClient(&config.AfricasTalkingConfig{}, profileCli, nil)
+	require.NoError(t, err)
+	unconfigured := httptest.NewServer(NewATServer(profileCli, nil, atCli, utility.NewSenderResolver(profileCli, time.Minute)).NewRouterV1())
+	t.Cleanup(unconfigured.Close)
+	require.Equal(t, http.StatusServiceUnavailable, postJSONWithToken(t, unconfigured, incomingSMS, "anything"))
+	require.Zero(t, profiles.createCalls())
 }

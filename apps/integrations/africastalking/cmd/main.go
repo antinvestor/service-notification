@@ -63,8 +63,10 @@ func main() {
 	}
 
 	// Create handlers with injected dependencies
-	senders := utility.NewSenderResolver(profileCli, time.Duration(cfg.SenderCacheTTLSeconds)*time.Second)
+	senders := utility.NewSenderResolver(profileCli, time.Duration(cfg.SenderCacheTTLSeconds)*time.Second).
+		WithCreateLimit(cfg.SenderCreateLimitPerMinute)
 	implementation := handlers.NewATServer(profileCli, notificationCli, africasTalkingCli, senders)
+	implementation.CallbackToken = cfg.CallbackToken
 	messageHandler := queue.NewMessageToSend(eventsMan, profileCli, notificationCli, africasTalkingCli)
 
 	serviceOptions := []frame.Option{

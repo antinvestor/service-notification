@@ -28,7 +28,13 @@ source = {contact_id, profile_id (only when the contact is linked to a profile),
 
 and no number anywhere (`source.detail`, extras and logs never carry it). Whether to
 create or link a profile is the consuming product's decision. Resolutions are cached in
-memory for `SENDER_CONTACT_CACHE_TTL_SECONDS` (default 120). The integration's service
+memory for `SENDER_CONTACT_CACHE_TTL_SECONDS` (default 120), and each route resolves at
+most `SENDER_CONTACT_CREATE_LIMIT_PER_MINUTE` (default 120) new senders a minute (beyond
+that the delivery is answered 503 and redelivered). Contacts are only created for
+authenticated deliveries: a WhatsApp webhook must be signed with the app secret, and an
+Africa's Talking callback must carry the route's callback token
+(`?token=`, `AFRICASTALKING_CALLBACK_TOKEN` or the route's stored `callback_token`; a
+route with neither answers 503). The integration's service
 account needs `contact_manage` and `profile_view` on `service_profile`. The Africa's
 Talking incoming-SMS webhook works the same way.
 
@@ -175,14 +181,30 @@ it. The lists are exported by `pkg/optout` (`OptOutKeywords`, `OptInKeywords`,
 conversation. The opt-out is global (not per partition). The keyword message still reaches
 the consumer, with `payload.opt_out` set, so it can confirm.
 
+Who can change an opt-out: only a **provider integration** (its service account is in
+`INBOUND_PROVIDER_SERVICES`, by `service_name` claim or client id, and it is an internal
+system caller), for a message whose `route_id` is a live receive route (`rx`/`trx`) of the
+message's channel that the caller can see. Anyone else who can call `Receive` (it needs
+only `notification_send`) stores the message, but its text changes nothing. Only typed
+text counts (WhatsApp `message_type` must be `text`), and a redelivered keyword message
+already stored is not applied again (a STOP redelivered after a later START does not undo
+it; two different STOP/START messages are applied in the order they arrive).
+
 When routing a send, a channel the recipient's contact opted out of is skipped: a
 profile-addressed or contact-addressed send falls back to the next channel (WhatsApp →
 SMS, or another contact). A send forced onto that channel (explicit `type` or route), or
-one with no channel left, fails with status extra `step=opt_out`, without fallback. The
-exception is a **reply**: a notification whose `parent_id` is an inbound message the same
-contact sent on that channel less than 24 hours ago, and that message is the STOP itself or
-was sent after it, is delivered (the confirmation of the STOP, answers to messages the
-person chose to send later). Replies to messages from before the STOP stay blocked. A
-button or list reply, caption or location is never a keyword (WhatsApp `message_type` must
-be `text`), and a redelivered keyword message already stored is not applied again. Profile's per-contact `NO_CONTACT`
-communication level keeps being honoured too.
+one with no channel left, fails with status extra `step=opt_out`, without fallback.
+
+Exceptions:
+
+- **One reply** to the contact's own message: a notification whose `parent_id` is an
+  inbound message the same contact sent on that channel less than 24 hours ago, that is
+  the STOP itself or was sent after it, sent from the partition that owns the receive
+  route the message arrived on, and that is the first (lowest id) reply to it. That is the
+  STOP confirmation, or one answer to a message the person chose to send later; further
+  replies to the same message stay blocked.
+- **Sign-in codes**: a send of a `PRIORITY_TEMPLATES` template (the contact verification
+  code) by an internal service ignores opt-outs, so STOP never locks anyone out of their
+  account. The decision is recorded on the notification (`opt_out_exempt`) at send time.
+
+Profile's per-contact `NO_CONTACT` communication level keeps being honoured too.

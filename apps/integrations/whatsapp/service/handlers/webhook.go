@@ -4,6 +4,7 @@ package handlers
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,7 +98,8 @@ func (ws *WebhookServer) Verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if query.Get("hub.mode") != "subscribe" || query.Get("hub.verify_token") != verifyToken {
+	if query.Get("hub.mode") != "subscribe" ||
+		subtle.ConstantTimeCompare([]byte(query.Get("hub.verify_token")), []byte(verifyToken)) != 1 {
 		ws.writeError(ctx, w, errors.New("webhook verification failed"), http.StatusForbidden)
 		return
 	}
@@ -257,7 +259,7 @@ func (ws *WebhookServer) handleMessage(ctx context.Context, routeID string, valu
 		return fmt.Errorf("%w: message has no sender or id", errMalformedItem)
 	}
 
-	sender, err := ws.senders.Resolve(ctx, "+"+client.NormaliseMSISDN(msg.From))
+	sender, err := ws.senders.ResolveForRoute(ctx, routeID, "+"+client.NormaliseMSISDN(msg.From))
 	if err != nil {
 		return fmt.Errorf("resolve sender: %w", err)
 	}

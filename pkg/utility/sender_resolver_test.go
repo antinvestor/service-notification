@@ -151,3 +151,24 @@ func TestIsTransient(t *testing.T) {
 	require.False(t, IsTransient(connect.NewError(connect.CodeFailedPrecondition, "x")))
 	require.False(t, IsTransient(ErrInvalidSender))
 }
+
+// New senders are bounded per route per minute; cached senders and other routes are
+// not affected, and the limit is transient (the provider redelivers).
+func TestSenderResolverCreateLimitPerRoute(t *testing.T) {
+	t.Parallel()
+	resolver := NewSenderResolver(&fakeContacts{}, time.Minute).WithCreateLimit(2)
+	ctx := context.Background()
+
+	_, err := resolver.ResolveForRoute(ctx, "route-a", "+254700000001")
+	require.NoError(t, err)
+	_, err = resolver.ResolveForRoute(ctx, "route-a", "+254700000002")
+	require.NoError(t, err)
+	_, err = resolver.ResolveForRoute(ctx, "route-a", "+254700000003")
+	require.ErrorIs(t, err, ErrSenderRateLimited)
+	require.True(t, IsTransient(err), "the provider redelivers later")
+
+	_, err = resolver.ResolveForRoute(ctx, "route-a", "+254700000001")
+	require.NoError(t, err, "a cached sender does not count")
+	_, err = resolver.ResolveForRoute(ctx, "route-b", "+254700000003")
+	require.NoError(t, err, "another route has its own budget")
+}
