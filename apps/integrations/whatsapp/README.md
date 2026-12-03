@@ -11,8 +11,84 @@ Send RPC ──► out.route (MSISDN → whatsapp, else sms) ──► out.queue
                                             POST /{phone_number_id}/messages ──► Meta
 Meta webhook ──► POST /receive/notification/{routeID}
                    ├─ statuses → StatusUpdate (by external id; failed + 131026/131047 → SMS fallback)
-                   └─ messages → Receive (type=whatsapp, route_id=routeID) → in.route → consumer queue
+                   └─ messages → sender number → profile contact → Receive (type=whatsapp,
+                                route_id=routeID, source={contact_id, profile_id?}) → in.route → consumer queue
 ```
+
+## Senders are profile contacts
+
+Services address people by profile-service contact id, never by number. For every
+inbound message the webhook calls profile `CreateContact` with the sender's E.164 number
+(get-or-create of a standalone contact; it never creates a profile) and then
+`GetByContact(contact_id)`. The notification is received with
+
+```
+source = {contact_id, profile_id (only when the contact is linked to a profile), profile_type}
+```
+
+and no number anywhere (`source.detail`, extras and logs never carry it). Whether to
+create or link a profile is the consuming product's decision. Resolutions are cached in
+memory for `SENDER_CONTACT_CACHE_TTL_SECONDS` (default 120). The integration's service
+account needs `contact_manage` and `profile_view` on `service_profile`. The Africa's
+Talking incoming-SMS webhook works the same way.
+
+Replies and alerts are sent to `recipient = {contact_id}` (or a profile id); routing and
+this worker resolve the number through profile, including for a contact that is not
+linked to any profile.
+
+### Inbound payload
+
+The message text is the notification `data` (text body, caption, or the title of a
+button/list reply). Metadata is in the notification `payload` (persisted; extras are not):
+
+| Key | Meaning |
+|-----|---------|
+| `wamid` | WhatsApp message id |
+| `message_type` | `text`, `interactive`, `button`, `image`, `location`, ... |
+| `timestamp` | Meta's unix timestamp (string) |
+| `reply_payload` | id of the button or list row the user picked (`interactive`/`button` replies) |
+| `context_wamid` | the message this one replies to |
+| `profile_name` | the sender's WhatsApp display name |
+| `phone_number_id` | the business phone number id that received it |
+| `media_id`, `media_mime_type`, `media_filename` | attached media |
+| `latitude`, `longitude` | shared location |
+| `opt_out` | `opt_out` / `opt_in` when the whole text was a keyword (see below) |
+
+The notification id is derived from the wamid, so Meta and queue redeliveries are stored once.
+
+### Webhook answers
+
+| Situation | Answer |
+|-----------|--------|
+| Signature mismatch | 401, nothing processed |
+| Malformed JSON | 400 |
+| An item without sender or id, or a number profile rejects | logged, skipped, 200 |
+| Profile or the notification service unavailable (also auth failures) | the rest of the batch is processed, then 503 so Meta redelivers |
+| Otherwise | 200 |
+
+## Interactive messages
+
+A WhatsApp notification sent without a template may carry
+`payload.whatsapp_interactive` (a JSON object, or a string holding one):
+
+```json
+{"type":"button","header":"optional","body":"Get alerts?","footer":"optional",
+ "buttons":[{"id":"alerts.on","title":"Yes"},{"id":"alerts.off","title":"No"}]}
+
+{"type":"list","header":"optional","body":"Karibu! Choose:","footer":"optional","button":"Menu",
+ "sections":[{"title":"optional","rows":[{"id":"menu.search","title":"Search jobs","description":"optional"}]}]}
+```
+
+The worker sends it as a Cloud API `interactive` message, enforcing Meta's limits:
+1–3 buttons, button title ≤ 20; 1–10 rows in total over ≤ 10 sections, row title ≤ 24,
+description ≤ 72, section title ≤ 24, list button label ≤ 20; body ≤ 1024, header and
+footer ≤ 60. Over-long titles, descriptions, labels, header and footer are cut at a word
+boundary with "…". Ids are never cut: a missing, duplicate or over-long id (button > 256,
+row > 200), no body or a body over 1024, the wrong number of options, a list without a
+button label or several sections without titles make the spec invalid, and the
+notification's `data` is sent as plain text instead — nothing is dropped. Make `data` a
+complete text fallback (numbered options).
+
 
 ## Enabling WhatsApp for a partition
 
@@ -57,13 +133,16 @@ templates.Template{
     Language: "en",
     Bodies:   map[string]string{templates.ChannelSMS: "Code {{.code}}", templates.ChannelWhatsApp: "Code {{.code}}"},
     Extra: map[string]any{templates.ExtraWhatsAppKey: map[string]any{
-        "name": "otp_code", "language": "en_US", "params": []any{"code", "expiryDate"},
+        "name": "otp_code", "languages": map[string]any{"en": "en_US", "sw": "sw"},
+        "language": "en_US", "params": []any{"code", "expiryDate"},
     }},
 }
 ```
 
 `params` (and optional `header_params`) list payload keys in the order of the Meta
-template placeholders. When the extra is present the worker sends a template message;
+template placeholders. The Meta language code is resolved as
+`languages[notification language]` (exact, case-insensitive, then the primary subtag:
+`sw-KE` → `sw`), then the fixed `language`, then the notification language, then `en`. When the extra is present the worker sends a template message;
 otherwise it sends the rendered `whatsapp` (or `text`/`default`/`sms`) body as text.
 
 ## Failure handling
@@ -73,8 +152,34 @@ otherwise it sends the rendered `whatsapp` (or `text`/`default`/`sms`) body as t
 | Rate limits, 5xx, transient errors | status `UNKNOWN`, message left on the queue for redelivery |
 | Recipient not on WhatsApp (131026) or re-engagement required (131047) | `FAILED` with `fallback_channel=sms`; the notification service sends a child notification over SMS |
 | Bad parameters, unknown template, auth errors | `FAILED`, no fallback; auth errors drop cached credentials and log at error level |
-| Webhook signature mismatch | 401, nothing processed |
-| One bad item in a webhook batch | logged, rest processed, 200 returned (Meta does not retry) |
+| User stopped marketing messages (131050) | `FAILED` with `marketing_opt_out=true`, never retried, no fallback |
+| Recipient opted out on the platform (STOP) | the notification service fails it with `step=opt_out` before it reaches this worker |
 
-Inbound message ids are derived from the WhatsApp message id, so Meta redeliveries are
-deduplicated by the notification service.
+## Opt-out (STOP)
+
+Platform-wide, in the notification service. An inbound WhatsApp or SMS message from a
+known contact whose **whole** text (case-insensitive, surrounding punctuation ignored) is
+an opt-out keyword records an opt-out for (contact, channel); an opt-in keyword removes
+it. The lists are exported by `pkg/optout` (`OptOutKeywords`, `OptInKeywords`,
+`Classify`):
+
+| | Keywords |
+|-|----------|
+| Opt out | `STOP`, `STOP ALL`, `UNSUBSCRIBE`, `OPT OUT`, `OPTOUT`, `ACHA`, `SITISHA`, `KOMESHA` |
+| Opt in | `START`, `UNSTOP`, `RESUME`, `ENDELEA`, `REJEA` |
+
+`CANCEL`, `END` and `QUIT` are deliberately not keywords: they occur naturally in a
+conversation. The opt-out is global (not per partition). The keyword message still reaches
+the consumer, with `payload.opt_out` set, so it can confirm.
+
+When routing a send, a channel the recipient's contact opted out of is skipped: a
+profile-addressed or contact-addressed send falls back to the next channel (WhatsApp →
+SMS, or another contact). A send forced onto that channel (explicit `type` or route), or
+one with no channel left, fails with status extra `step=opt_out`, without fallback. The
+exception is a **reply**: a notification whose `parent_id` is an inbound message the same
+contact sent on that channel less than 24 hours ago, and that message is the STOP itself or
+was sent after it, is delivered (the confirmation of the STOP, answers to messages the
+person chose to send later). Replies to messages from before the STOP stay blocked. A
+button or list reply, caption or location is never a keyword (WhatsApp `message_type` must
+be `text`), and a redelivered keyword message already stored is not applied again. Profile's per-contact `NO_CONTACT`
+communication level keeps being honoured too.
