@@ -211,6 +211,8 @@ type notificationBusiness struct {
 	rootTemplates repository.TemplateOwner
 	// legacyTemplateLookups counts sends that needed the legacy template lookup.
 	legacyTemplateLookups telemetry.Counter
+	// optOuts records inbound STOP/START keywords; nil disables recording.
+	optOuts repository.OptOutRepository
 }
 
 func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificationv1.Notification) (*commonv1.StatusResponse, error) {
@@ -283,6 +285,12 @@ func (nb *notificationBusiness) QueueIn(ctx context.Context, message *notificati
 	}
 
 	n.LanguageID = language.GetID()
+
+	// Recorded before the save, so a failure is returned and the provider redelivers.
+	if err = nb.applyOptOutKeyword(ctx, n); err != nil {
+		logger.WithError(err).Warn("could not apply opt-out keyword")
+		return nil, err
+	}
 
 	// The save handler writes the notification together with its initial status.
 	err = nb.eventsMan.Emit(ctx, events.NotificationSaveEvent, n)

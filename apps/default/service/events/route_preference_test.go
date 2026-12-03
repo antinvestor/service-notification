@@ -8,6 +8,7 @@ import (
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
+	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/stretchr/testify/require"
 )
 
@@ -177,4 +178,45 @@ func TestReachableContactsAndChannels(t *testing.T) {
 	require.Equal(t, "mail-unverified", contactForChannel(contacts, models.RouteTypeEmailForm).GetId())
 	require.Nil(t, contactForChannel(contacts, "push"))
 	require.Empty(t, channelTypesForContacts(nil))
+}
+
+func TestOptOutAwareChannelSelection(t *testing.T) {
+	t.Parallel()
+
+	phoneA := &profilev1.ContactObject{Id: "a", Type: profilev1.ContactType_MSISDN}
+	phoneB := &profilev1.ContactObject{Id: "b", Type: profilev1.ContactType_MSISDN}
+	mail := &profilev1.ContactObject{Id: "m", Type: profilev1.ContactType_EMAIL}
+
+	tests := []struct {
+		name         string
+		contacts     []*profilev1.ContactObject
+		optOuts      repository.OptOuts
+		wantChannels []string
+		wantContact  map[string]string // channel -> contact id ("" = none)
+	}{
+		{name: "no opt-outs", contacts: []*profilev1.ContactObject{phoneA, mail},
+			wantChannels: []string{"whatsapp", "sms", "email"}, wantContact: map[string]string{"whatsapp": "a", "sms": "a", "email": "m"}},
+		{name: "whatsapp opted out keeps sms", contacts: []*profilev1.ContactObject{phoneA},
+			optOuts:      repository.OptOuts{"a": {"whatsapp": {}}},
+			wantChannels: []string{"sms"}, wantContact: map[string]string{"whatsapp": "", "sms": "a"}},
+		{name: "second phone takes whatsapp", contacts: []*profilev1.ContactObject{phoneA, phoneB},
+			optOuts:      repository.OptOuts{"a": {"whatsapp": {}}},
+			wantChannels: []string{"sms", "whatsapp"}, wantContact: map[string]string{"whatsapp": "b", "sms": "a"}},
+		{name: "everything opted out", contacts: []*profilev1.ContactObject{phoneA},
+			optOuts:      repository.OptOuts{"a": {"whatsapp": {}, "sms": {}}},
+			wantChannels: nil, wantContact: map[string]string{"whatsapp": "", "sms": ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.wantChannels, channelTypesForContactsAllowed(tt.contacts, tt.optOuts))
+			for channel, want := range tt.wantContact {
+				require.Equal(t, want, contactForChannelAllowed(tt.contacts, channel, tt.optOuts).GetId(), channel)
+			}
+		})
+	}
+
+	require.Equal(t, []string{"sms"}, allowedChannels([]string{"whatsapp", "sms"}, "a", repository.OptOuts{"a": {"whatsapp": {}}}))
+	require.Equal(t, []string{"whatsapp", "sms"}, allowedChannels([]string{"whatsapp", "sms"}, "", repository.OptOuts{"": {"whatsapp": {}}}),
+		"an empty contact id never matches")
 }

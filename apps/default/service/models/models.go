@@ -526,3 +526,20 @@ func (*EmailLayout) TableName() string { return "email_layouts" }
 func EmailLayoutVersionKey(tenantID, partitionID string, version int) string {
 	return fmt.Sprintf("%s/%s/%d", tenantID, partitionID, version)
 }
+
+// ContactOptOut records that a contact asked the platform to stop messaging it on a
+// channel (an inbound STOP). It is global: one row per (contact, channel), honoured by
+// every partition, and read and written under the system scope.
+type ContactOptOut struct {
+	data.BaseModel
+
+	ContactID string `gorm:"type:varchar(50);not null;uniqueIndex:uq_contact_opt_outs_contact_channel,priority:1"`
+	Channel   string `gorm:"type:varchar(20);not null;uniqueIndex:uq_contact_opt_outs_contact_channel,priority:2"`
+	// Keyword is the normalised keyword that opted the contact out.
+	Keyword string `gorm:"type:varchar(30)"`
+	// NotificationID is the inbound notification that carried the keyword.
+	NotificationID string `gorm:"type:varchar(50)"`
+}
+
+// TableName keeps opt-outs in contact_opt_outs.
+func (*ContactOptOut) TableName() string { return "contact_opt_outs" }

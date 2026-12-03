@@ -130,6 +130,7 @@ func main() {
 	templateRepo := repository.NewTemplateRepository(ctx, dbPool, workMan)
 	templateDataRepo := repository.NewTemplateDataRepository(ctx, dbPool, workMan)
 	routeRepo := repository.NewRouteRepository(ctx, dbPool, workMan)
+	optOutRepo := repository.NewOptOutRepository(ctx, dbPool, workMan)
 	layoutRepo := repository.NewLayoutRepository(ctx, dbPool, workMan)
 
 	// Email layouts: resolved per partition (own, then ancestors in the tenant, then the
@@ -145,6 +146,7 @@ func main() {
 		business.WithStaffChecker(authz.NewStaffChecker(sm.GetAuthorizer(ctx))),
 		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
 		business.WithPriorityTemplates(cfg.PriorityTemplates...),
+		business.WithOptOuts(optOutRepo),
 		business.WithRootTemplatePartition(cfg.RootTemplateTenantID, cfg.RootTemplatePartitionID),
 		business.WithRoutingClaimTimeout(cfg.RoutingClaimTimeout))
 
@@ -180,7 +182,7 @@ func main() {
 			events2.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 			events2.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
-			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
+			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, optOutRepo),
 			events2.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli,
 				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo,
 				events2.WithOutQueueRootTemplates(cfg.RootTemplateTenantID, cfg.RootTemplatePartitionID),

@@ -58,10 +58,27 @@ func (r *recordingEvents) statuses() []*models.NotificationStatus {
 	return out
 }
 
-// profilesByID serves GetById from a fixed map.
+// profilesByID serves GetById from a fixed map, and GetByContact from the profile
+// holding the contact; byContact overrides it (e.g. an unlinked contact's synthetic
+// profile without an id).
 type profilesByID struct {
 	profilev1connect.ProfileServiceClient
-	profiles map[string]*profilev1.ProfileObject
+	profiles  map[string]*profilev1.ProfileObject
+	byContact map[string]*profilev1.ProfileObject
+}
+
+func (p *profilesByID) GetByContact(_ context.Context, req *profilev1.GetByContactRequest) (*profilev1.GetByContactResponse, error) {
+	if obj, ok := p.byContact[req.GetContact()]; ok {
+		return &profilev1.GetByContactResponse{Data: obj}, nil
+	}
+	for _, obj := range p.profiles {
+		for _, c := range obj.GetContacts() {
+			if c.GetId() == req.GetContact() {
+				return &profilev1.GetByContactResponse{Data: obj}, nil
+			}
+		}
+	}
+	return nil, connect.NewError(connect.CodeNotFound, "contact not found")
 }
 
 func (p *profilesByID) GetById(_ context.Context, req *profilev1.GetByIdRequest) (*profilev1.GetByIdResponse, error) {
@@ -80,7 +97,8 @@ func TestNotificationOutRouteSuite(t *testing.T) {
 	suite.Run(t, new(NotificationOutRouteTestSuite))
 }
 
-func (s *NotificationOutRouteTestSuite) createRepos(t *testing.T, depOpts *definition.DependencyOption) (context.Context, repository.NotificationRepository, repository.RouteRepository) {
+func (s *NotificationOutRouteTestSuite) createReposWithOptOuts(t *testing.T, depOpts *definition.DependencyOption) (
+	context.Context, repository.NotificationRepository, repository.RouteRepository, repository.OptOutRepository) {
 	ctx := t.Context()
 	cfg, err := config.FromEnv[aconfig.NotificationConfig]()
 	require.NoError(t, err)
@@ -105,7 +123,8 @@ func (s *NotificationOutRouteTestSuite) createRepos(t *testing.T, depOpts *defin
 	require.NoError(t, svc.Run(ctx, ""))
 
 	return ctx, repository.NewNotificationRepository(ctx, dbPool, svc.WorkManager()),
-		repository.NewRouteRepository(ctx, dbPool, svc.WorkManager())
+		repository.NewRouteRepository(ctx, dbPool, svc.WorkManager()),
+		repository.NewOptOutRepository(ctx, dbPool, svc.WorkManager())
 }
 
 func (s *NotificationOutRouteTestSuite) Test_ProfileOnlyRecipientRoutesByProfileContact() {
@@ -140,7 +159,7 @@ func (s *NotificationOutRouteTestSuite) Test_ProfileOnlyRecipientRoutesByProfile
 	}
 
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
-		ctx, notificationRepo, routeRepo := s.createRepos(t, dep)
+		ctx, notificationRepo, routeRepo, optOutRepo := s.createReposWithOptOuts(t, dep)
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
@@ -151,7 +170,7 @@ func (s *NotificationOutRouteTestSuite) Test_ProfileOnlyRecipientRoutesByProfile
 				require.NoError(t, notificationRepo.Create(ctx, n))
 
 				rec := &recordingEvents{}
-				handler := NewNotificationOutRoute(ctx, rec, &profilesByID{profiles: profiles}, notificationRepo, routeRepo)
+				handler := NewNotificationOutRoute(ctx, rec, &profilesByID{profiles: profiles}, notificationRepo, routeRepo, optOutRepo)
 				id := n.GetID()
 				require.NoError(t, handler.Execute(ctx, &id))
 

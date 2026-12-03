@@ -41,6 +41,7 @@ type ServiceResources struct {
 	TemplateRepo           repository.TemplateRepository
 	TemplateDataRepo       repository.TemplateDataRepository
 	RouteRepo              repository.RouteRepository
+	OptOutRepo             repository.OptOutRepository
 
 	// Business layer
 	NotificationBusiness business.NotificationBusiness
@@ -159,6 +160,7 @@ func (bs *BaseTestSuite) createService(
 	templateRepo := repository.NewTemplateRepository(ctx, dbPool, workMan)
 	templateDataRepo := repository.NewTemplateDataRepository(ctx, dbPool, workMan)
 	routeRepo := repository.NewRouteRepository(ctx, dbPool, workMan)
+	optOutRepo := repository.NewOptOutRepository(ctx, dbPool, workMan)
 
 	// Register event handlers with proper dependencies (same as main.go lines 92-98)
 	svc.Init(ctx, append(evtsMan.Options(), frame.WithRegisterEvents(
@@ -166,7 +168,7 @@ func (bs *BaseTestSuite) createService(
 		events.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 		events.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 		events.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
-		events.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo),
+		events.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, optOutRepo),
 		events.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli, notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo)))...)
 
 	// Get absolute path to migrations directory using source file location
@@ -198,6 +200,7 @@ func (bs *BaseTestSuite) createService(
 		business.WithStaffChecker(authz.NewStaffChecker(svc.SecurityManager().GetAuthorizer(ctx))),
 		business.WithSensitiveTemplates(cfg.SensitiveTemplates...),
 		business.WithPriorityTemplates(cfg.PriorityTemplates...),
+		business.WithOptOuts(optOutRepo),
 	)
 
 	// Package all resources for easy reuse
@@ -208,6 +211,7 @@ func (bs *BaseTestSuite) createService(
 		TemplateRepo:           templateRepo,
 		TemplateDataRepo:       templateDataRepo,
 		RouteRepo:              routeRepo,
+		OptOutRepo:             optOutRepo,
 		NotificationBusiness:   notificationBusiness,
 	}
 

@@ -24,7 +24,7 @@ func Migrate(ctx context.Context, dbManager datastore.Manager, migrationPath str
 	if err := dbManager.Migrate(ctx, dbPool, migrationPath,
 		&models.Route{}, &models.Language{}, &models.Template{},
 		&models.TemplateData{}, &models.Notification{}, &models.NotificationStatus{},
-		&models.EmailLayout{}); err != nil {
+		&models.EmailLayout{}, &models.ContactOptOut{}); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
 

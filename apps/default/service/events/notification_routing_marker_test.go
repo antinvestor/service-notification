@@ -72,7 +72,7 @@ func (s *SaveOrderingSuite) Test_QueuedRoutingIsNotRoutedTwice() {
 		profiles := &profilesByID{profiles: map[string]*profilev1.ProfileObject{"p-phone": {Id: "p-phone",
 			Contacts: []*profilev1.ContactObject{{Id: "c-phone", Type: profilev1.ContactType_MSISDN, Detail: "+254700000001", Verified: true}}}}}
 		routeRec := &recordingEvents{}
-		route := NewNotificationOutRoute(ctx, routeRec, profiles, repos.notifications, repos.routes)
+		route := NewNotificationOutRoute(ctx, routeRec, profiles, repos.notifications, repos.routes, repos.optOuts)
 		id := n.GetID()
 		var wg sync.WaitGroup
 		for range 3 {

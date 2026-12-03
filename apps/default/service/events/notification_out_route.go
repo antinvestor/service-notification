@@ -3,6 +3,9 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"buf.build/gen/go/antinvestor/profile/connectrpc/go/v2/profile/v1/profilev1connect"
@@ -24,6 +27,7 @@ type NotificationOutRoute struct {
 	profileCli       profilev1connect.ProfileServiceClient
 	notificationRepo repository.NotificationRepository
 	routeRepo        repository.RouteRepository
+	optOutRepo       repository.OptOutRepository
 }
 
 // NewNotificationOutRoute creates a new NotificationOutRoute event handler
@@ -31,13 +35,15 @@ type NotificationOutRoute struct {
 const stepRoutedForQueue = repository.StepRoutedForQueue
 
 func NewNotificationOutRoute(ctx context.Context, eventMan events.Manager, profileCli profilev1connect.ProfileServiceClient,
-	notificationRepo repository.NotificationRepository, routeRepo repository.RouteRepository) *NotificationOutRoute {
+	notificationRepo repository.NotificationRepository, routeRepo repository.RouteRepository,
+	optOutRepo repository.OptOutRepository) *NotificationOutRoute {
 
 	return &NotificationOutRoute{
 		eventMan:         eventMan,
 		profileCli:       profileCli,
 		notificationRepo: notificationRepo,
 		routeRepo:        routeRepo,
+		optOutRepo:       optOutRepo,
 	}
 }
 
@@ -78,92 +84,40 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 		return nil
 	}
 
-	var profileObj *profilev1.ProfileObject
-
-	if n.RecipientProfileID == "" {
-
-		if n.RecipientContactID == "" {
-			logger.Error("recipient contact id is empty")
-
-			nStatus := models.NotificationStatus{
-				NotificationID: n.GetID(),
-				State:          int32(commonv1.STATE_INACTIVE),
-				Status:         int32(commonv1.STATUS_FAILED),
-				Extra: data.JSONMap{
-					"error": "recipient contact id is empty",
-					"step":  "validate_recipient",
-				},
-			}
-
-			nStatus.GenID(ctx)
-			_ = event.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
-			return nil
-		}
-
-		p, profileErr := event.profileCli.GetByContact(ctx, &profilev1.GetByContactRequest{Contact: n.RecipientContactID})
-		if profileErr != nil {
-			logger.WithError(profileErr).Error("could not get profile by contact")
-			if frame.ErrorIsNotFound(profileErr) {
-				nStatus := models.NotificationStatus{
-					NotificationID: n.GetID(),
-					State:          int32(commonv1.STATE_INACTIVE),
-					Status:         int32(commonv1.STATUS_FAILED),
-					Extra: data.JSONMap{
-						"error": "profile not found for contact",
-						"step":  "lookup_profile_by_contact",
-					},
-				}
-				nStatus.GenID(ctx)
-				_ = event.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
-				return nil
-			}
-			return profileErr
-		}
-
-		profileObj = p.GetData()
-	} else {
-
-		p, profileErr := event.profileCli.GetById(ctx, &profilev1.GetByIdRequest{Id: n.RecipientProfileID})
-		if profileErr != nil {
-			logger.WithError(profileErr).Error("could not get profile by id")
-			if frame.ErrorIsNotFound(profileErr) {
-				nStatus := models.NotificationStatus{
-					NotificationID: n.GetID(),
-					State:          int32(commonv1.STATE_INACTIVE),
-					Status:         int32(commonv1.STATUS_FAILED),
-					Extra: data.JSONMap{
-						"error": "profile not found",
-						"step":  "lookup_profile_by_id",
-					},
-				}
-				nStatus.GenID(ctx)
-				_ = event.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
-				return nil
-			}
-			return profileErr
-		}
-
-		profileObj = p.GetData()
+	profileObj, done, err := event.recipientProfile(ctx, logger, n)
+	if err != nil || done {
+		return err
 	}
 
-	var channelTypes []string
 	// Profile-addressed notifications without a contact are routed by the profile's reachable
 	// contacts (verified first); the chosen contact is pinned on the notification so the
 	// integration delivers to exactly that contact.
 	var profileContacts []*profilev1.ContactObject
-	resolveProfileContact := n.RecipientContactID == "" && n.RouteID == ""
+	profileAddressed := n.RecipientContactID == ""
+	resolveProfileContact := profileAddressed && n.RouteID == ""
 
-	if resolveProfileContact {
+	if profileAddressed {
 		profileContacts = reachableContacts(profileObj)
-		channelTypes = channelTypesForContacts(profileContacts)
-	} else {
-		contact := filterContactFromProfileByID(profileObj, n.RecipientContactID)
+	}
 
-		var contactType profilev1.ContactType
-		if contact != nil {
-			contactType = contact.Type
-		}
-		channelTypes = channelTypesForContact(contactType)
+	// Channels the recipient opted out of (an inbound STOP) are skipped; a reply within
+	// the customer-service window to the sender's own inbound message is exempt.
+	optOuts, err := event.recipientOptOuts(ctx, n, profileContacts)
+	if err != nil {
+		logger.WithError(err).Error("could not read recipient opt-outs")
+		return err
+	}
+
+	var channelTypes []string
+	var forcedOptOut string
+	if resolveProfileContact {
+		channelTypes, forcedOptOut = profileChannels(n, profileContacts, optOuts)
+	} else {
+		channelTypes, forcedOptOut = contactChannels(n, filterContactFromProfileByID(profileObj, n.RecipientContactID), optOuts)
+	}
+
+	if forcedOptOut != "" {
+		return event.failOptedOut(ctx, logger, n, forcedOptOut)
 	}
 
 	route, channel, fallback, err := routeWithChannelPreference(ctx, event.routeRepo, models.RouteModeTransmit, n,
@@ -205,11 +159,12 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 
 	n.RouteID = route.ID
 	updateColumns := []string{"route_id", "notification_type"}
-	if resolveProfileContact {
-		if contact := contactForChannel(profileContacts, channel); contact != nil {
-			n.RecipientContactID = contact.GetId()
-			updateColumns = append(updateColumns, "recipient_contact_id")
-		}
+	pinned, optedOut := pinRecipientContact(n, profileAddressed, profileContacts, channel, optOuts)
+	if optedOut {
+		return event.failOptedOut(ctx, logger, n, channel)
+	}
+	if pinned {
+		updateColumns = append(updateColumns, "recipient_contact_id")
 	}
 	// Record the route and mark the notification routed in one conditional update: of
 	// several deliveries of this step (redelivery, a sweep after a long backlog) only the
@@ -263,6 +218,176 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 
 	logger.Debug("event handler completed successfully")
 	return nil
+}
+
+// recipientProfile loads the recipient's profile: by profile id, else by contact id (an
+// unlinked contact comes back as a synthetic profile without an id holding just that
+// contact). done reports that the notification was failed and routing stops.
+func (event *NotificationOutRoute) recipientProfile(ctx context.Context, logger *util.LogEntry,
+	n *models.Notification) (profile *profilev1.ProfileObject, done bool, err error) {
+	fail := func(reason, step string) (*profilev1.ProfileObject, bool, error) {
+		nStatus := models.NotificationStatus{
+			NotificationID: n.GetID(),
+			State:          int32(commonv1.STATE_INACTIVE),
+			Status:         int32(commonv1.STATUS_FAILED),
+			Extra:          data.JSONMap{"error": reason, "step": step},
+		}
+		nStatus.GenID(ctx)
+		_ = event.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
+		return nil, true, nil
+	}
+
+	if n.RecipientProfileID != "" {
+		p, profileErr := event.profileCli.GetById(ctx, &profilev1.GetByIdRequest{Id: n.RecipientProfileID})
+		if profileErr != nil {
+			logger.WithError(profileErr).Error("could not get profile by id")
+			if frame.ErrorIsNotFound(profileErr) {
+				return fail("profile not found", "lookup_profile_by_id")
+			}
+			return nil, false, profileErr
+		}
+		return p.GetData(), false, nil
+	}
+
+	if n.RecipientContactID == "" {
+		logger.Error("recipient contact id is empty")
+		return fail("recipient contact id is empty", "validate_recipient")
+	}
+
+	p, profileErr := event.profileCli.GetByContact(ctx, &profilev1.GetByContactRequest{Contact: n.RecipientContactID})
+	if profileErr != nil {
+		logger.WithError(profileErr).Error("could not get profile by contact")
+		if frame.ErrorIsNotFound(profileErr) {
+			return fail("profile not found for contact", "lookup_profile_by_contact")
+		}
+		return nil, false, profileErr
+	}
+	return p.GetData(), false, nil
+}
+
+// pinRecipientContact pins, for a profile-addressed notification, the first contact that
+// can be reached on channel and did not opt out of it. optedOut reports that the routed
+// channel may not be used: the profile's contacts for it all opted out, or the addressed
+// contact did.
+func pinRecipientContact(n *models.Notification, profileAddressed bool, contacts []*profilev1.ContactObject,
+	channel string, optOuts repository.OptOuts) (pinned, optedOut bool) {
+	if !profileAddressed {
+		return false, optOuts.Has(n.RecipientContactID, channel)
+	}
+	if contact := contactForChannelAllowed(contacts, channel, optOuts); contact != nil {
+		n.RecipientContactID = contact.GetId()
+		return true, false
+	}
+	return false, contactForChannel(contacts, channel) != nil
+}
+
+// profileChannels returns the channels a profile-addressed notification may use, and
+// the channel to fail it on when it is forced onto (or only has) channels its contacts
+// opted out of.
+func profileChannels(n *models.Notification, contacts []*profilev1.ContactObject,
+	optOuts repository.OptOuts) (channels []string, optedOut string) {
+	channels = channelTypesForContactsAllowed(contacts, optOuts)
+	all := channelTypesForContacts(contacts)
+	switch {
+	// An explicit channel every reachable contact opted out of is not replaced by
+	// another channel: the send fails.
+	case n.NotificationType != "" && slices.Contains(all, n.NotificationType) && !slices.Contains(channels, n.NotificationType):
+		return channels, n.NotificationType
+	case len(channels) == 0 && len(all) > 0:
+		// Every reachable channel is opted out.
+		return channels, all[0]
+	}
+	return channels, ""
+}
+
+// contactChannels is profileChannels for a notification addressed to one contact.
+func contactChannels(n *models.Notification, contact *profilev1.ContactObject,
+	optOuts repository.OptOuts) (channels []string, optedOut string) {
+	var contactType profilev1.ContactType
+	if contact != nil {
+		contactType = contact.GetType()
+	}
+	all := channelTypesForContact(contactType)
+	channels = allowedChannels(all, n.RecipientContactID, optOuts)
+	switch {
+	case n.RouteID == "" && n.NotificationType != "" && optOuts.Has(n.RecipientContactID, n.NotificationType) &&
+		slices.Contains(all, n.NotificationType):
+		return channels, n.NotificationType
+	case len(channels) == 0 && len(all) > 0:
+		return channels, all[0]
+	}
+	return channels, ""
+}
+
+// replyWindow is how long after an inbound message a reply to it may reach a contact
+// that opted out (Meta's customer-service window).
+const replyWindow = 24 * time.Hour
+
+// StepOptOut is the status step of a send refused because the recipient opted out.
+const StepOptOut = "opt_out"
+
+// recipientOptOuts returns the opt-outs of the notification's recipient contacts, less
+// the one exemption: a reply (ParentID) to an inbound message the same contact sent on
+// that channel less than replyWindow ago.
+func (event *NotificationOutRoute) recipientOptOuts(ctx context.Context, n *models.Notification,
+	profileContacts []*profilev1.ContactObject) (repository.OptOuts, error) {
+	if event.optOutRepo == nil {
+		return repository.OptOuts{}, nil
+	}
+	ids := []string{n.RecipientContactID}
+	for _, c := range profileContacts {
+		ids = append(ids, c.GetId())
+	}
+	optOuts, err := event.optOutRepo.OptedOut(ctx, ids...)
+	if err != nil || len(optOuts) == 0 || n.ParentID == "" {
+		return optOuts, err
+	}
+
+	// The inbound message may belong to another partition (the integration's); it is
+	// read by id under the system scope and only exempts its own sender and channel.
+	parent, err := event.notificationRepo.GetByID(repository.SystemScope(ctx, "reply window of an opted-out contact"), n.ParentID)
+	if err != nil {
+		if data.ErrorIsNoRows(err) || frame.ErrorIsNotFound(err) {
+			return optOuts, nil
+		}
+		return nil, fmt.Errorf("read replied-to notification: %w", err)
+	}
+	if parent.OutBound || parent.SenderContactID == "" || time.Since(parent.CreatedAt) >= replyWindow {
+		return optOuts, nil
+	}
+	// Only the opt-out message itself, or a message the contact chose to send after
+	// opting out, opens the window: replies to older messages stay blocked.
+	record := optOuts.Get(parent.SenderContactID, parent.NotificationType)
+	if record == nil || (record.NotificationID != parent.GetID() && parent.CreatedAt.Before(record.CreatedAt)) {
+		return optOuts, nil
+	}
+	exempt := make(map[string]*models.ContactOptOut, len(optOuts[parent.SenderContactID]))
+	for ch, rec := range optOuts[parent.SenderContactID] {
+		if ch != parent.NotificationType {
+			exempt[ch] = rec
+		}
+	}
+	optOuts[parent.SenderContactID] = exempt
+	return optOuts, nil
+}
+
+// failOptedOut ends a send whose channel the recipient opted out of. There is no
+// fallback to another channel.
+func (event *NotificationOutRoute) failOptedOut(ctx context.Context, logger *util.LogEntry, n *models.Notification, channel string) error {
+	logger.WithFields(map[string]any{"channel": channel, "contact_id": n.RecipientContactID}).
+		Info("recipient opted out of the channel, not sending")
+	nStatus := models.NotificationStatus{
+		NotificationID: n.GetID(),
+		State:          int32(commonv1.STATE_INACTIVE),
+		Status:         int32(commonv1.STATUS_FAILED),
+		Extra: data.JSONMap{
+			"error":   "recipient opted out of " + channel,
+			"step":    StepOptOut,
+			"channel": channel,
+		},
+	}
+	nStatus.GenID(ctx)
+	return event.eventMan.Emit(ctx, NotificationStatusSaveEvent, &nStatus)
 }
 
 // routedColumns returns the routing result columns to record with the routed marker.
