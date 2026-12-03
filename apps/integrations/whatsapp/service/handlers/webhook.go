@@ -39,13 +39,16 @@ type WebhookServer struct {
 	notificationCli notificationv1connect.NotificationServiceClient
 	whatsAppCli     *client.Client
 	senders         *utility.SenderResolver
+	// receiveRoutes maps the app's phone number ids to their receive routes.
+	receiveRoutes map[string]string
 }
 
 // NewWebhookServer wires the webhook. senders resolves an inbound sender's number to a
 // profile contact, so the number itself never leaves this service.
 func NewWebhookServer(cfg *config.WhatsAppConfig, notificationCli notificationv1connect.NotificationServiceClient,
 	whatsAppCli *client.Client, senders *utility.SenderResolver) *WebhookServer {
-	return &WebhookServer{cfg: cfg, notificationCli: notificationCli, whatsAppCli: whatsAppCli, senders: senders}
+	return &WebhookServer{cfg: cfg, notificationCli: notificationCli, whatsAppCli: whatsAppCli, senders: senders,
+		receiveRoutes: config.ParsePairs(cfg.ReceiveRoutes)}
 }
 
 // NewRouterV1 mounts the webhook at the same path shape the other integrations use, so a
@@ -55,6 +58,18 @@ func (ws *WebhookServer) NewRouterV1() *http.ServeMux {
 	mux.HandleFunc("GET /receive/notification/{routeID}", ws.Verify)
 	mux.HandleFunc("POST /receive/notification/{routeID}", ws.Receive)
 	return mux
+}
+
+// receiveRoute is the receive route of a message to phoneNumberID: the number's route
+// from WHATSAPP_RECEIVE_ROUTES (all of the app's numbers share its one webhook), or,
+// when no map is configured, the webhook URL's route. known is false for a number the
+// map does not list.
+func (ws *WebhookServer) receiveRoute(urlRoute, phoneNumberID string) (route string, known bool) {
+	if len(ws.receiveRoutes) == 0 {
+		return urlRoute, true
+	}
+	route, known = ws.receiveRoutes[phoneNumberID]
+	return route, known
 }
 
 func (ws *WebhookServer) writeError(ctx context.Context, w http.ResponseWriter, err error, code int) {
@@ -161,9 +176,15 @@ func (ws *WebhookServer) Receive(w http.ResponseWriter, r *http.Request) {
 	for _, entry := range payload.Entry {
 		for _, change := range entry.Changes {
 			value := change.Value
+			msgRoute, known := ws.receiveRoute(routeID, value.Metadata.PhoneNumberID)
 			for _, msg := range value.Messages {
 				messages++
-				record(ws.handleMessage(ctx, routeID, value, msg), "inbound message", msg.ID)
+				if !known {
+					log.WithField("phone_number_id", value.Metadata.PhoneNumberID).
+						Warn("inbound message to a phone number with no receive route, dropped")
+					continue
+				}
+				record(ws.handleMessage(ctx, msgRoute, value, msg), "inbound message", msg.ID)
 			}
 			for _, status := range value.Statuses {
 				statuses++

@@ -406,3 +406,29 @@ func TestSendUsesServiceWideCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Bearer tok-123", graph.last(t).auth)
 }
+
+// One app, several numbers: the shared token sends from the number of the message's
+// send route, other routes from the default number.
+func TestSendFromTheRoutesNumber(t *testing.T) {
+	t.Parallel()
+
+	graph := &graphStub{status: http.StatusOK, body: acceptedResponse}
+	cli := newTestClient(t, graph)
+	cli.cfg.AccessToken, cli.cfg.PhoneNumberID = "shared-token", "111"
+	cli.sendRoutes = config.ParsePairs("route-tx-stawicv=222")
+
+	_, err := cli.Send(context.Background(), headersFor("route-tx-stawicv"), textNotification("kazi"))
+	require.NoError(t, err)
+	require.Equal(t, "/v21.0/222/messages", graph.last(t).path)
+	require.Equal(t, "Bearer shared-token", graph.last(t).auth)
+
+	_, err = cli.Send(context.Background(), headersFor("route-tx-platform"), textNotification("code 1234"))
+	require.NoError(t, err)
+	require.Equal(t, "/v21.0/111/messages", graph.last(t).path)
+}
+
+func TestParsePairs(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, map[string]string{"a": "1", "b": "2"}, config.ParsePairs(" a=1, b = 2 ,,c=, =3,d"))
+	require.Empty(t, config.ParsePairs(""))
+}

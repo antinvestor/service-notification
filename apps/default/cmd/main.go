@@ -182,7 +182,8 @@ func main() {
 			events2.NewNotificationStatusSave(ctx, evtsMan, notificationRepo, notificationStatusRepo),
 			events2.NewNotificationInRoute(ctx, qMan, evtsMan, notificationRepo, routeRepo),
 			events2.NewNotificationInQueue(ctx, qMan, evtsMan, notificationRepo, languageRepo, routeRepo, profileCli, notificationStatusRepo),
-			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, optOutRepo),
+			events2.NewNotificationOutRoute(ctx, evtsMan, profileCli, notificationRepo, routeRepo, optOutRepo).
+				WithPriorityRoutePartition(cfg.PriorityRoutePartitionID),
 			events2.NewNotificationOutQueue(ctx, qMan, evtsMan, profileCli, tenancyCli,
 				notificationRepo, notificationStatusRepo, languageRepo, templateRepo, templateDataRepo, routeRepo,
 				events2.WithOutQueueRootTemplates(cfg.RootTemplateTenantID, cfg.RootTemplatePartitionID),

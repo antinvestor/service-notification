@@ -279,3 +279,48 @@ func (s *NotificationOutRouteTestSuite) Test_UnlinkedContactRoutes() {
 		require.Len(t, rec.emitted[NotificationOutQueueEvent], 1)
 	})
 }
+
+// Sign-in codes from any partition go out on the platform partition's send route (the
+// platform's own WhatsApp number); everything else uses the partition's routes, and a
+// code falls back to them when the platform has no route for the channel.
+func (s *NotificationOutRouteTestSuite) Test_SignInCodesUsePlatformRoute() {
+	phone := func(id string) *profilev1.ContactObject {
+		return &profilev1.ContactObject{Id: id, Type: profilev1.ContactType_MSISDN, Detail: "+254700000009", Verified: true}
+	}
+	profiles := map[string]*profilev1.ProfileObject{
+		"pp1": {Id: "pp1", Contacts: []*profilev1.ContactObject{phone("cp1")}},
+	}
+
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, notificationRepo, routeRepo, optOutRepo := s.createReposWithOptOuts(t, dep)
+		system := repository.SystemScope(ctx, "test")
+
+		own := &models.Route{Name: "wa cv", Mode: models.RouteModeTransmit, RouteType: models.RouteTypeWhatsAppForm, Uri: "mem://wa-cv"}
+		own.GenID(ctx)
+		own.TenantID, own.PartitionID = seededTenantID, seededPartitionID
+		require.NoError(t, routeRepo.Create(ctx, own))
+		platform := &models.Route{Name: "wa platform", Mode: models.RouteModeTransmit, RouteType: models.RouteTypeWhatsAppForm, Uri: "mem://wa-platform"}
+		platform.GenID(ctx)
+		platform.TenantID, platform.PartitionID = "platform-tenant", "platform-partition"
+		require.NoError(t, routeRepo.Create(system, platform))
+
+		route := func(t *testing.T, priorityPartition string, exempt bool) *models.Notification {
+			n := &models.Notification{RecipientContactID: "cp1", OutBound: true, OptOutExempt: exempt}
+			n.GenID(ctx)
+			n.TenantID, n.PartitionID = seededTenantID, seededPartitionID
+			require.NoError(t, notificationRepo.Create(ctx, n))
+			handler := NewNotificationOutRoute(ctx, &recordingEvents{}, &profilesByID{profiles: profiles}, notificationRepo, routeRepo, optOutRepo).
+				WithPriorityRoutePartition(priorityPartition)
+			id := n.GetID()
+			require.NoError(t, handler.Execute(ctx, &id))
+			saved, err := notificationRepo.GetByID(ctx, id)
+			require.NoError(t, err)
+			return saved
+		}
+
+		require.Equal(t, platform.GetID(), route(t, "platform-partition", true).RouteID, "a sign-in code uses the platform number")
+		require.Equal(t, own.GetID(), route(t, "platform-partition", false).RouteID, "other messages use the partition's number")
+		require.Equal(t, own.GetID(), route(t, "", true).RouteID, "without a platform partition, the partition's number")
+		require.Equal(t, own.GetID(), route(t, "empty-partition", true).RouteID, "no platform route for the channel: the partition's")
+	})
+}

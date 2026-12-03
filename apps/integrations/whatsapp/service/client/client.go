@@ -17,6 +17,7 @@ import (
 	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
 	"buf.build/gen/go/antinvestor/settingz/connectrpc/go/v2/settings/v1/settingsv1connect"
 	"github.com/antinvestor/service-notification/apps/integrations/whatsapp/config"
+	"github.com/antinvestor/service-notification/pkg/constants"
 	"github.com/antinvestor/service-notification/pkg/integration/credentials"
 	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/util"
@@ -68,6 +69,7 @@ type SendResult struct {
 // settings service holds.
 type Client struct {
 	cfg         *config.WhatsAppConfig
+	sendRoutes  map[string]string
 	httpClient  *http.Client
 	profileCli  profilev1connect.ProfileServiceClient
 	credentials *credentials.Resolver
@@ -81,6 +83,7 @@ func NewClient(cfg *config.WhatsAppConfig, profileCli profilev1connect.ProfileSe
 	}
 	return &Client{
 		cfg:         cfg,
+		sendRoutes:  config.ParsePairs(cfg.SendRoutes),
 		httpClient:  &http.Client{Timeout: timeout},
 		profileCli:  profileCli,
 		credentials: credentials.New(settingsCli, cfg.SettingsIntegrationName, cfg.SettingsIntegrationID),
@@ -93,11 +96,19 @@ func (c *Client) Credentials() *credentials.Resolver {
 }
 
 // sendCredentials is the access token and phone number id to send with: the
-// service-wide ones (WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, from the
-// deployment's secret) when both are set, otherwise the connection's stored ones.
+// service-wide token (WHATSAPP_ACCESS_TOKEN) with the route's number
+// (WHATSAPP_SEND_ROUTES, else WHATSAPP_PHONE_NUMBER_ID), otherwise the connection's
+// stored credentials.
 func (c *Client) sendCredentials(ctx context.Context, headers map[string]string) (string, string, error) {
-	if c.cfg.AccessToken != "" && c.cfg.PhoneNumberID != "" {
-		return c.cfg.AccessToken, c.cfg.PhoneNumberID, nil
+	if c.cfg.AccessToken != "" {
+		// One app, several numbers: the route picks the number, the token is shared.
+		number := c.sendRoutes[headers[constants.RouteIDHeaderName]]
+		if number == "" {
+			number = c.cfg.PhoneNumberID
+		}
+		if number != "" {
+			return c.cfg.AccessToken, number, nil
+		}
 	}
 	creds, err := c.credentials.Resolve(ctx, headers)
 	if err != nil {

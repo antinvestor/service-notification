@@ -380,3 +380,44 @@ func TestReceiveRefusedWhenNoSecretConfigured(t *testing.T) {
 	require.Empty(t, received)
 	require.Empty(t, statuses)
 }
+
+// Two numbers of one Meta app share its one webhook: each message goes to the receive
+// route of the number it was sent to (metadata.phone_number_id), whatever URL Meta
+// called; a number with no route is dropped.
+func TestReceiveRoutesByPhoneNumber(t *testing.T) {
+	t.Parallel()
+
+	body := `{"object":"whatsapp_business_account","entry":[{"id":"WABA","changes":[
+	  {"field":"messages","value":{"messaging_product":"whatsapp","metadata":{"display_phone_number":"254700000001","phone_number_id":"111"},
+	    "messages":[{"from":"254712345678","id":"wamid.A","timestamp":"1725600000","type":"text","text":{"body":"hi"}}]}},
+	  {"field":"messages","value":{"messaging_product":"whatsapp","metadata":{"display_phone_number":"254700000002","phone_number_id":"222"},
+	    "messages":[{"from":"254712345679","id":"wamid.B","timestamp":"1725600001","type":"text","text":{"body":"kazi"}}]}},
+	  {"field":"messages","value":{"messaging_product":"whatsapp","metadata":{"display_phone_number":"254700000003","phone_number_id":"999"},
+	    "messages":[{"from":"254712345670","id":"wamid.C","timestamp":"1725600002","type":"text","text":{"body":"?"}}]}}
+	]}]}`
+
+	stub := &testsupport.NotificationStub{}
+	cfg := &config.WhatsAppConfig{AppSecret: "shared-secret", ReceiveRoutes: "111=route-rx-platform, 222=route-rx-stawicv"}
+	srv := newServer(t, cfg, stub)
+
+	resp := post(t, srv, "route-rx-platform", body, client.Sign("shared-secret", []byte(body)))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	received, _ := stub.Snapshot()
+	routes := map[string]string{}
+	for _, n := range received {
+		routes[n.GetPayload().AsMap()["wamid"].(string)] = n.GetRouteId()
+	}
+	require.Equal(t, map[string]string{"wamid.A": "route-rx-platform", "wamid.B": "route-rx-stawicv"}, routes,
+		"each number's message goes to its own route; an unknown number is dropped")
+
+	// Without a map the URL's route is used, as before.
+	legacy := &testsupport.NotificationStub{}
+	srv2 := newServer(t, &config.WhatsAppConfig{AppSecret: "shared-secret"}, legacy)
+	resp = post(t, srv2, "route-url", body, client.Sign("shared-secret", []byte(body)))
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	received, _ = legacy.Snapshot()
+	require.Len(t, received, 3)
+	for _, n := range received {
+		require.Equal(t, "route-url", n.GetRouteId())
+	}
+}

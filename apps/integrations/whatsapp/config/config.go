@@ -1,6 +1,8 @@
 package config
 
 import (
+	"strings"
+
 	"github.com/pitabwire/frame/v3/config"
 )
 
@@ -37,6 +39,17 @@ type WhatsAppConfig struct {
 	// plain configuration.
 	AccessToken   string `envDefault:"" env:"WHATSAPP_ACCESS_TOKEN"`
 	PhoneNumberID string `envDefault:"" env:"WHATSAPP_PHONE_NUMBER_ID"`
+
+	// SendRoutes maps send (tx) route ids to the phone number id each sends from
+	// ("<tx route id>=<phone number id>,..."), for several numbers in one Meta app
+	// sharing one access token. A route not listed sends from PhoneNumberID.
+	SendRoutes string `envDefault:"" env:"WHATSAPP_SEND_ROUTES"`
+	// ReceiveRoutes maps the phone number ids of this app to the receive (rx) route
+	// their inbound messages go to ("<phone number id>=<rx route id>,..."). Meta sends
+	// every number's events to the app's one webhook, so the number in the event
+	// (metadata.phone_number_id), not the URL, picks the route. When set, a message
+	// to a number not listed is dropped; when empty, the URL's route id is used.
+	ReceiveRoutes string `envDefault:"" env:"WHATSAPP_RECEIVE_ROUTES"`
 	VerifyToken   string `envDefault:"" env:"WHATSAPP_VERIFY_TOKEN"`
 
 	RequestTimeoutSeconds int `envDefault:"30" env:"WHATSAPP_REQUEST_TIMEOUT_SECONDS"`
@@ -47,4 +60,17 @@ type WhatsAppConfig struct {
 	// SenderCreateLimitPerMinute bounds how many new senders a route resolves to
 	// profile contacts a minute.
 	SenderCreateLimitPerMinute int `envDefault:"120" env:"SENDER_CONTACT_CREATE_LIMIT_PER_MINUTE"`
+}
+
+// ParsePairs reads "key=value,key=value" (spaces trimmed, empty items skipped).
+func ParsePairs(raw string) map[string]string {
+	out := map[string]string{}
+	for _, item := range strings.Split(raw, ",") {
+		key, value, ok := strings.Cut(strings.TrimSpace(item), "=")
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		if ok && key != "" && value != "" {
+			out[key] = value
+		}
+	}
+	return out
 }

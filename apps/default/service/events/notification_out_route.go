@@ -28,6 +28,39 @@ type NotificationOutRoute struct {
 	notificationRepo repository.NotificationRepository
 	routeRepo        repository.RouteRepository
 	optOutRepo       repository.OptOutRepository
+	// priorityPartition, when set, is the partition whose send routes carry sign-in
+	// codes (OptOutExempt sends) from every partition: the platform's own number.
+	priorityPartition string
+}
+
+// WithPriorityRoutePartition makes sign-in codes from every partition go out on the
+// send routes of partition (e.g. the platform's WhatsApp number), falling back to the
+// sending partition's own routes when it has none for the channel.
+func (event *NotificationOutRoute) WithPriorityRoutePartition(partition string) *NotificationOutRoute {
+	event.priorityPartition = partition
+	return event
+}
+
+// routeNotification picks the send route: a sign-in code first tries the priority
+// partition's routes, everything else (and a code it cannot place) the
+// notification's own partition.
+func (event *NotificationOutRoute) routeNotification(ctx context.Context, n *models.Notification,
+	channelTypes []string) (*models.Route, string, bool, error) {
+	if event.priorityPartition != "" && n.OptOutExempt && n.RouteID == "" && n.PartitionID != event.priorityPartition {
+		probe := *n
+		probe.PartitionID = event.priorityPartition
+		route, channel, fallback, err := routeWithChannelPreference(
+			repository.SystemScope(ctx, "platform route for a sign-in code"), event.routeRepo,
+			models.RouteModeTransmit, &probe, channelTypes)
+		switch {
+		case err == nil:
+			n.NotificationType = probe.NotificationType
+			return route, channel, fallback, nil
+		case !errors.Is(err, ErrNoRouteMatched):
+			return nil, "", false, err
+		}
+	}
+	return routeWithChannelPreference(ctx, event.routeRepo, models.RouteModeTransmit, n, channelTypes)
 }
 
 // NewNotificationOutRoute creates a new NotificationOutRoute event handler
@@ -120,8 +153,7 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 		return event.failOptedOut(ctx, logger, n, forcedOptOut)
 	}
 
-	route, channel, fallback, err := routeWithChannelPreference(ctx, event.routeRepo, models.RouteModeTransmit, n,
-		channelTypes)
+	route, channel, fallback, err := event.routeNotification(ctx, n, channelTypes)
 	if err != nil {
 		logger.WithError(err).Error("could not route notification")
 

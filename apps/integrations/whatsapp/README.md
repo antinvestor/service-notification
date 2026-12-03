@@ -134,6 +134,27 @@ complete text fallback (numbered options).
    `route_type=whatsapp`) whose queue your consumer application reads. Statuses arrive
    on the same webhook and resolve by the message id regardless of the route.
 
+## Several numbers in one Meta app
+
+One Meta app (one app secret, one access token, one WhatsApp Business Account) can hold
+several phone numbers, e.g. the platform's number for sign-in codes and a product's
+number for its own conversations. Meta sends every number's events to the app's **one**
+webhook URL, so:
+
+- `WHATSAPP_RECEIVE_ROUTES="<phone number id>=<rx route id>,..."`: an inbound message goes
+  to the receive route of the number it was sent to (`metadata.phone_number_id`), whatever
+  route id the URL names; a number not listed is dropped. Empty: the URL's route id.
+- `WHATSAPP_SEND_ROUTES="<tx route id>=<phone number id>,..."`: a message sent on that
+  route goes out from that number with the shared `WHATSAPP_ACCESS_TOKEN`; other routes
+  use `WHATSAPP_PHONE_NUMBER_ID`.
+- In the notification service, `PRIORITY_ROUTE_PARTITION_ID` names the partition whose
+  send routes carry sign-in codes (`PRIORITY_TEMPLATES` sent by internal services) from
+  every partition, e.g. the root partition's route bound to the platform number; a
+  partition's own routes carry everything else, and a code falls back to them when the
+  priority partition has no route for the channel.
+
+Phone number ids are not secret; the token and app secret are.
+
 ## Templates
 
 Free-form text works inside the 24-hour customer-service window. Business-initiated
