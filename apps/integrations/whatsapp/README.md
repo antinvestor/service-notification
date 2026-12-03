@@ -61,6 +61,7 @@ The notification id is derived from the wamid, so Meta and queue redeliveries ar
 | Situation | Answer |
 |-----------|--------|
 | Signature mismatch | 401, nothing processed |
+| No app secret for the route (env or stored credentials) | 503, nothing processed: unsigned deliveries are never accepted |
 | Malformed JSON | 400 |
 | An item without sender or id, or a number profile rejects | logged, skipped, 200 |
 | Profile or the notification service unavailable (also auth failures) | the rest of the batch is processed, then 503 so Meta redelivers |
@@ -114,7 +115,9 @@ complete text fallback (numbered options).
    ```
 
    `app_secret` and `verify_token` can instead be set service-wide via
-   `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN`.
+   `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN`. An app secret is required: a route
+   with none answers every webhook delivery 503 (nothing unsigned is ever accepted;
+   Meta redelivers once the secret is in place).
 
 3. **Webhook** in Meta App Dashboard → WhatsApp → Configuration:
    callback URL `https://<host>/receive/notification/<rx-route-id>`, subscribed to the

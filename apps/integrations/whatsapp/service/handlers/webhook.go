@@ -123,14 +123,17 @@ func (ws *WebhookServer) Receive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Every delivery must be signed. Without an app secret nothing can be
+	// verified, so nothing is accepted: 503 tells Meta to redeliver once the
+	// secret is configured, and an unsigned call never reaches a consumer.
 	appSecret, _ := ws.connectionSecrets(ctx, routeID)
-	if appSecret != "" {
-		if !client.VerifySignature(appSecret, body, r.Header.Get(client.SignatureHeader)) {
-			ws.writeError(ctx, w, errors.New("invalid webhook signature"), http.StatusUnauthorized)
-			return
-		}
-	} else {
-		log.Warn("no app secret configured, accepting unsigned webhook")
+	if appSecret == "" {
+		ws.writeError(ctx, w, errors.New("webhook app secret is not configured"), http.StatusServiceUnavailable)
+		return
+	}
+	if !client.VerifySignature(appSecret, body, r.Header.Get(client.SignatureHeader)) {
+		ws.writeError(ctx, w, errors.New("invalid webhook signature"), http.StatusUnauthorized)
+		return
 	}
 
 	var payload client.WebhookPayload

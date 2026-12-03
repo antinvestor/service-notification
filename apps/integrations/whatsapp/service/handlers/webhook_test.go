@@ -364,16 +364,19 @@ func TestReceiveRejectsBadRequests(t *testing.T) {
 	require.Empty(t, statuses)
 }
 
-func TestReceiveUnsignedWhenNoSecretConfigured(t *testing.T) {
+func TestReceiveRefusedWhenNoSecretConfigured(t *testing.T) {
 	t.Parallel()
 
 	stub := &testsupport.NotificationStub{}
 	srv := newServer(t, &config.WhatsAppConfig{}, stub)
 
-	// A route with no stored credentials and no env secret accepts unsigned payloads.
+	// A route with no stored credentials and no env secret cannot verify a
+	// delivery: signed or not, it is refused and nothing is forwarded.
 	resp := post(t, srv, "route-dev", inboundBody, "")
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	received, _ := stub.Snapshot()
-	require.Len(t, received, 2)
-	require.Equal(t, "route-dev", received[0].GetRouteId())
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	resp = post(t, srv, "route-dev", inboundBody, client.Sign("guess", []byte(inboundBody)))
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	received, statuses := stub.Snapshot()
+	require.Empty(t, received)
+	require.Empty(t, statuses)
 }
