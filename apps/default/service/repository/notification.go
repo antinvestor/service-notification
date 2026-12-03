@@ -17,8 +17,10 @@ type NotificationRepository interface {
 	datastore.BaseRepository[*models.Notification]
 	GetByIDList(ctx context.Context, id ...string) ([]*models.Notification, error)
 	GetByExternalID(ctx context.Context, externalID string) (*models.Notification, error)
-	// FirstReplyID is the id of the first (lowest id) outbound notification of
-	// partitionID that replies to parentID, or "" when there is none.
+	// FirstReplyID is the lowest id among the outbound notifications of partitionID
+	// whose parent is parentID, or "" when there is none. Ids are xids, so this is
+	// normally the earliest reply; replies stored at the same moment are ordered by id,
+	// and two routed concurrently may both see themselves as first.
 	FirstReplyID(ctx context.Context, parentID, partitionID string) (string, error)
 
 	// ClaimRouting claims a released, not yet routed notification for routing. It

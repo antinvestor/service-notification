@@ -27,12 +27,14 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/events"
 	"github.com/antinvestor/service-notification/apps/default/service/handlers"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
+	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	waconfig "github.com/antinvestor/service-notification/apps/integrations/whatsapp/config"
 	waclient "github.com/antinvestor/service-notification/apps/integrations/whatsapp/service/client"
 	wahandlers "github.com/antinvestor/service-notification/apps/integrations/whatsapp/service/handlers"
 	waqueue "github.com/antinvestor/service-notification/apps/integrations/whatsapp/service/queue"
 	pkgevents "github.com/antinvestor/service-notification/pkg/events"
 	"github.com/antinvestor/service-notification/pkg/utility"
+	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/security"
@@ -205,8 +207,31 @@ func serveConnect(t *testing.T, mux *http.ServeMux) string {
 	return srv.URL
 }
 
+// e2eOptions shape the environment: restricted runs the core as a role row-level
+// security applies to (as deployed); routeTenant/routePartition put the WhatsApp routes
+// in a partition other than the integration's (production: the integration's service
+// account is in the platform root, the routes in a product partition).
+type e2eOptions struct {
+	restricted                  bool
+	routeTenant, routePartition string
+}
+
 func (s *WhatsAppE2ESuite) setup(t *testing.T, dep *definition.DependencyOption) *e2eEnv {
-	svc, ctx, res := s.CreateService(t, dep)
+	return s.setupWith(t, dep, e2eOptions{})
+}
+
+func (s *WhatsAppE2ESuite) setupWith(t *testing.T, dep *definition.DependencyOption, opts e2eOptions) *e2eEnv {
+	var svc *frame.Service
+	var ctx context.Context
+	var res *ServiceResources
+	if opts.restricted {
+		svc, ctx, res, _ = s.CreateRestrictedService(t, dep)
+	} else {
+		svc, ctx, res = s.CreateService(t, dep)
+	}
+	if opts.routeTenant == "" {
+		opts.routeTenant, opts.routePartition = e2eTenantID, e2ePartitionID
+	}
 
 	// The WhatsApp integration's service account: only it may record STOP/START.
 	claims := &security.AuthenticationClaims{TenantID: e2eTenantID, PartitionID: e2ePartitionID,
@@ -221,8 +246,8 @@ func (s *WhatsAppE2ESuite) setup(t *testing.T, dep *definition.DependencyOption)
 	addRoute := func(mode, uri string) string {
 		route := &models.Route{Name: "wa " + mode, Mode: mode, RouteType: models.RouteTypeWhatsAppForm, Uri: uri}
 		route.GenID(ctx)
-		route.TenantID, route.PartitionID = e2eTenantID, e2ePartitionID
-		require.NoError(t, res.RouteRepo.Create(ctx, route))
+		route.TenantID, route.PartitionID = opts.routeTenant, opts.routePartition
+		require.NoError(t, res.RouteRepo.Create(repository.SystemScope(ctx, "e2e routes"), route))
 		return route.GetID()
 	}
 	rxTopic, txTopic := "mem://wa-rx-"+suffix, "mem://wa-tx-"+suffix
@@ -509,4 +534,39 @@ func waitChild(t *testing.T, env *e2eEnv, parentID string) *models.Notification 
 	require.Eventually(t, func() bool { child = findChildOf(t, env, parentID); return child != nil }, e2eWait, e2eTick,
 		"no fallback child for %s", parentID)
 	return child
+}
+
+// Production shape: the WhatsApp integration's service account lives in the platform
+// root partition, the WhatsApp routes in a product partition, and row-level security
+// applies. An inbound STOP on the product's receive route still reaches its consumer
+// and records the opt-out; START removes it.
+func (s *WhatsAppE2ESuite) Test_KeywordsAcrossPartitions() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		env := s.setupWith(t, dep, e2eOptions{restricted: true,
+			routeTenant: "d7gi6lkpf2t67dlsqre0", routePartition: "d7gi6lkpf2t67dlsqreg"})
+		const seeker = "254733000222"
+		// Row-level security is in force (the runtime connects as a non-bypass role): a
+		// caller of an unrelated partition cannot see the product's route.
+		stranger := &security.AuthenticationClaims{TenantID: "stranger-tenant", PartitionID: "stranger-partition"}
+		stranger.Subject = "stranger"
+		_, err := env.res.RouteRepo.GetByID(stranger.ClaimsToContext(context.Background()), env.rxRoute)
+		require.Error(t, err, "RLS must hide another tenant's route")
+
+		env.postWebhook(t, inboundText(seeker, "wamid.XP-STOP", "STOP"))
+		stop := env.waitInbound(t, "wamid.XP-STOP")
+		require.Equal(t, env.rxRoute, stop.GetRouteId())
+		require.Equal(t, "opt_out", stop.GetPayload().AsMap()[business.PayloadKeyOptOut])
+		contactID := stop.GetSource().GetContactId()
+		require.NotEmpty(t, contactID)
+		optOuts, err := env.res.OptOutRepo.OptedOut(env.ctx, contactID)
+		require.NoError(t, err)
+		require.True(t, optOuts.Has(contactID, "whatsapp"), "STOP on another partition's route is recorded")
+
+		env.postWebhook(t, inboundText(seeker, "wamid.XP-START", "START"))
+		start := env.waitInbound(t, "wamid.XP-START")
+		require.Equal(t, "opt_in", start.GetPayload().AsMap()[business.PayloadKeyOptOut])
+		optOuts, err = env.res.OptOutRepo.OptedOut(env.ctx, contactID)
+		require.NoError(t, err)
+		require.False(t, optOuts.Has(contactID, "whatsapp"))
+	})
 }

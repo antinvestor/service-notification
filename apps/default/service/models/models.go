@@ -483,6 +483,9 @@ func NewFallbackNotification(ctx context.Context, parent *Notification, channel 
 		Payload:              parent.Payload.Copy(),
 		ReleasedAt:           &now,
 		Priority:             parent.Priority,
+		// A sign-in code stays exempt from opt-outs on its fallback channel: a code
+		// WhatsApp could not deliver (131026) must still reach the person by SMS.
+		OptOutExempt: parent.OptOutExempt,
 	}
 	child.TenantID = parent.TenantID
 	child.PartitionID = parent.PartitionID
