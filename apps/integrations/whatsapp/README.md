@@ -121,7 +121,10 @@ complete text fallback (numbered options).
    ```
 
    `app_secret` and `verify_token` can instead be set service-wide via
-   `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN`. An app secret is required: a route
+   `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN`, and `access_token` and
+   `phone_number_id` via `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_PHONE_NUMBER_ID` (both set:
+   every message is sent with them, no settings lookup). A single-number deployment sets
+   all four from its secret and stores nothing in the settings service. An app secret is required: a route
    with none answers every webhook delivery 503 (nothing unsigned is ever accepted;
    Meta redelivers once the secret is in place).
 

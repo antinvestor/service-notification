@@ -92,14 +92,27 @@ func (c *Client) Credentials() *credentials.Resolver {
 	return c.credentials
 }
 
+// sendCredentials is the access token and phone number id to send with: the
+// service-wide ones (WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, from the
+// deployment's secret) when both are set, otherwise the connection's stored ones.
+func (c *Client) sendCredentials(ctx context.Context, headers map[string]string) (string, string, error) {
+	if c.cfg.AccessToken != "" && c.cfg.PhoneNumberID != "" {
+		return c.cfg.AccessToken, c.cfg.PhoneNumberID, nil
+	}
+	creds, err := c.credentials.Resolve(ctx, headers)
+	if err != nil {
+		return "", "", err
+	}
+	return creds[CredentialAccessToken], creds[CredentialPhoneNumberID], nil
+}
+
 // Send delivers a queued notification: a template message when the notification carries a
 // WhatsApp template definition, otherwise a free-form text message.
 func (c *Client) Send(ctx context.Context, headers map[string]string, notification *notificationv1.Notification) (*SendResult, error) {
-	creds, err := c.credentials.Resolve(ctx, headers)
+	token, phoneNumberID, err := c.sendCredentials(ctx, headers)
 	if err != nil {
 		return nil, err
 	}
-	token, phoneNumberID := creds[CredentialAccessToken], creds[CredentialPhoneNumberID]
 	if token == "" || phoneNumberID == "" {
 		return nil, fmt.Errorf("connection %q credentials need %s and %s",
 			credentials.ConnectionName(headers), CredentialAccessToken, CredentialPhoneNumberID)

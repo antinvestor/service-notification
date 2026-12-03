@@ -383,3 +383,26 @@ func TestSendTemplateUsesLanguagesMap(t *testing.T) {
 	require.Equal(t, "3", params[0].(map[string]any)["text"])
 	require.Equal(t, "https://x/d", params[1].(map[string]any)["text"])
 }
+
+// Service-wide credentials (the deployment's secret) send every message without a
+// settings lookup; a route with no stored credentials then still works.
+func TestSendUsesServiceWideCredentials(t *testing.T) {
+	t.Parallel()
+
+	graph := &graphStub{status: http.StatusOK, body: acceptedResponse}
+	cli := newTestClient(t, graph)
+	cli.cfg.AccessToken, cli.cfg.PhoneNumberID = "env-token", "777"
+
+	_, err := cli.Send(context.Background(), headersFor("route-unknown"), textNotification("hi"))
+	require.NoError(t, err)
+	req := graph.last(t)
+	require.Equal(t, "/v21.0/777/messages", req.path)
+	require.Equal(t, "Bearer env-token", req.auth)
+
+	// Only one of the two set: the connection's stored credentials are used.
+	cli2 := newTestClient(t, graph)
+	cli2.cfg.AccessToken = "env-token"
+	_, err = cli2.Send(context.Background(), headersFor("route-wa"), textNotification("hi"))
+	require.NoError(t, err)
+	require.Equal(t, "Bearer tok-123", graph.last(t).auth)
+}

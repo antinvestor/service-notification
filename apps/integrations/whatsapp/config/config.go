@@ -30,8 +30,14 @@ type WhatsAppConfig struct {
 
 	// AppSecret signs webhook payloads (X-Hub-Signature-256). VerifyToken answers the
 	// webhook subscription handshake. Both may instead be stored per connection.
-	AppSecret   string `envDefault:"" env:"WHATSAPP_APP_SECRET"`
-	VerifyToken string `envDefault:"" env:"WHATSAPP_VERIFY_TOKEN"`
+	AppSecret string `envDefault:"" env:"WHATSAPP_APP_SECRET"`
+	// AccessToken (a permanent system-user token) and PhoneNumberID, when both are
+	// set, send every message (single-number deployments); otherwise the connection's
+	// stored credentials are used. Set them from the deployment's secret, never in
+	// plain configuration.
+	AccessToken   string `envDefault:"" env:"WHATSAPP_ACCESS_TOKEN"`
+	PhoneNumberID string `envDefault:"" env:"WHATSAPP_PHONE_NUMBER_ID"`
+	VerifyToken   string `envDefault:"" env:"WHATSAPP_VERIFY_TOKEN"`
 
 	RequestTimeoutSeconds int `envDefault:"30" env:"WHATSAPP_REQUEST_TIMEOUT_SECONDS"`
 
