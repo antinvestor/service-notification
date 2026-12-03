@@ -145,7 +145,12 @@ and Swahili, with a copy-code button). Put it on the contact verification templa
 {"name": "stawi_login_code", "languages": {"en": "en", "sw": "sw"}, "params": ["code"], "button_params": ["code"]}
 ```
 
-`button_params` fills dynamic URL / copy-code buttons in order (button index 0, 1, ...).
+`button_params` fills dynamic URL / copy-code buttons in order (button index 0, 1, ...),
+sent as Meta expects for an authentication template's copy-code (and one-tap) button:
+`{"type":"button","sub_type":"url","index":"0","parameters":[{"type":"text","text":<code>}]}`.
+The core seeds this definition on `template.profilev1.contact.verification` (data
+migration `20261203_whatsapp_login_code_template.sql`), and with
+`PRIORITY_ROUTE_PARTITION_ID` the codes leave from the platform partition's number.
 
 When WhatsApp cannot deliver (the number is not on WhatsApp, 131026, or no template
 outside the window, 131047) the integration asks for an SMS fallback. If the deployment has

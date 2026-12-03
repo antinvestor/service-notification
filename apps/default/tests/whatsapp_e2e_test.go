@@ -612,3 +612,55 @@ func (s *WhatsAppE2ESuite) Test_NotOnWhatsAppWithoutSMSFailsClearly() {
 			"no fallback without a route to carry it")
 	})
 }
+
+// A sign-in code to a phone contact goes out as the Meta authentication template
+// stawi_login_code (seeded on the contact verification template), in the person's
+// language, with the code in the body and in the copy-code button, so it is delivered
+// outside the 24-hour window without any SMS provider.
+func (s *WhatsAppE2ESuite) Test_SignInCodeUsesAuthenticationTemplate() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		env := s.setup(t, dep)
+		const number = "254722000077"
+		env.postWebhook(t, inboundText(number, "wamid.IN-OTP", "hi"))
+		in := env.waitInbound(t, "wamid.IN-OTP")
+
+		// The contact verification template as the 20261203 data migration leaves it
+		// (this package's database is built from the models, without the SQL seeds).
+		data, err := structpb.NewStruct(map[string]any{"text": "Your code is {{.code}}"})
+		require.NoError(t, err)
+		extra, err := structpb.NewStruct(map[string]any{"whatsapp": map[string]any{
+			"name": "stawi_login_code", "language": "en", "languages": map[string]any{"en": "en", "sw": "sw"},
+			"params": []any{"code"}, "button_params": []any{"code"}}})
+		require.NoError(t, err)
+		_, err = env.res.NotificationBusiness.TemplateSave(env.ctx, &notificationv1.TemplateSaveRequest{
+			Name: "template.profilev1.contact.verification", LanguageCode: "sw", Data: data, Extra: extra})
+		require.NoError(t, err)
+
+		payload, err := structpb.NewStruct(map[string]any{"code": "482913", "expiryDate": "10:15"})
+		require.NoError(t, err)
+		before := env.graph.count()
+		n := &notificationv1.Notification{
+			Recipient: &commonv1.ContactLink{ContactId: in.GetSource().GetContactId()}, Type: "whatsapp",
+			Template: "template.profilev1.contact.verification", Payload: payload,
+		}
+		n.AutoRelease = true
+		n.Language = "sw"
+		stream, err := env.notifCli.Send(env.ctx, &notificationv1.SendRequest{Data: []*notificationv1.Notification{n}})
+		require.NoError(t, err)
+		_, err = stream.Receive()
+		require.NoError(t, err)
+		_ = stream.Close()
+
+		sent := env.waitGraph(t, before+1)
+		require.Equal(t, "template", sent["type"])
+		tmpl := sent["template"].(map[string]any)
+		require.Equal(t, "stawi_login_code", tmpl["name"])
+		require.Equal(t, "sw", tmpl["language"].(map[string]any)["code"])
+		components := tmpl["components"].([]any)
+		require.Len(t, components, 2)
+		body, button := components[0].(map[string]any), components[1].(map[string]any)
+		require.Equal(t, "482913", body["parameters"].([]any)[0].(map[string]any)["text"])
+		require.Equal(t, "button", button["type"])
+		require.Equal(t, "482913", button["parameters"].([]any)[0].(map[string]any)["text"])
+	})
+}
