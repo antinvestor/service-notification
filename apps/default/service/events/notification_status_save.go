@@ -52,7 +52,7 @@ func (e *NotificationStatusSave) fallbackRouteExists(ctx context.Context, n *mod
 		return true, nil // not configured: behave as before and let routing decide
 	}
 	partitions := []string{n.PartitionID}
-	if n.OptOutExempt && e.priorityPartition != "" {
+	if n.OptOutExempt && e.priorityPartition != "" && len(PriorityChannels([]string{channel})) > 0 {
 		partitions = append(partitions, e.priorityPartition)
 	}
 	scope := repository.SystemScope(ctx, "fallback route check")

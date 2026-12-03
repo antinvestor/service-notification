@@ -289,6 +289,8 @@ func (s *NotificationOutRouteTestSuite) Test_SignInCodesUsePlatformRoute() {
 	}
 	profiles := map[string]*profilev1.ProfileObject{
 		"pp1": {Id: "pp1", Contacts: []*profilev1.ContactObject{phone("cp1")}},
+		"pp2": {Id: "pp2", Contacts: []*profilev1.ContactObject{
+			{Id: "cm2", Type: profilev1.ContactType_EMAIL, Detail: "x@example.com", Verified: true}}},
 	}
 
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
@@ -304,8 +306,13 @@ func (s *NotificationOutRouteTestSuite) Test_SignInCodesUsePlatformRoute() {
 		platform.TenantID, platform.PartitionID = "platform-tenant", "platform-partition"
 		require.NoError(t, routeRepo.Create(system, platform))
 
-		route := func(t *testing.T, priorityPartition string, exempt bool) *models.Notification {
-			n := &models.Notification{RecipientContactID: "cp1", OutBound: true, OptOutExempt: exempt}
+		platformMail := &models.Route{Name: "mail platform", Mode: models.RouteModeTransmit, RouteType: models.RouteTypeEmailForm, Uri: "mem://mail-platform"}
+		platformMail.GenID(ctx)
+		platformMail.TenantID, platformMail.PartitionID = "platform-tenant", "platform-partition"
+		require.NoError(t, routeRepo.Create(system, platformMail))
+
+		routeTo := func(t *testing.T, contact, priorityPartition string, exempt bool) *models.Notification {
+			n := &models.Notification{RecipientContactID: contact, OutBound: true, OptOutExempt: exempt}
 			n.GenID(ctx)
 			n.TenantID, n.PartitionID = seededTenantID, seededPartitionID
 			require.NoError(t, notificationRepo.Create(ctx, n))
@@ -317,10 +324,15 @@ func (s *NotificationOutRouteTestSuite) Test_SignInCodesUsePlatformRoute() {
 			require.NoError(t, err)
 			return saved
 		}
+		route := func(t *testing.T, priorityPartition string, exempt bool) *models.Notification {
+			return routeTo(t, "cp1", priorityPartition, exempt)
+		}
 
 		require.Equal(t, platform.GetID(), route(t, "platform-partition", true).RouteID, "a sign-in code uses the platform number")
 		require.Equal(t, own.GetID(), route(t, "platform-partition", false).RouteID, "other messages use the partition's number")
 		require.Equal(t, own.GetID(), route(t, "", true).RouteID, "without a platform partition, the partition's number")
 		require.Equal(t, own.GetID(), route(t, "empty-partition", true).RouteID, "no platform route for the channel: the partition's")
+		require.Equal(t, seededMailRouteID, routeTo(t, "cm2", "platform-partition", true).RouteID,
+			"an email code keeps its partition's sender: only WhatsApp codes use the platform number")
 	})
 }

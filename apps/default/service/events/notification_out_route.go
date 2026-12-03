@@ -41,17 +41,35 @@ func (event *NotificationOutRoute) WithPriorityRoutePartition(partition string) 
 	return event
 }
 
+// priorityRouteChannels are the channels whose sign-in codes leave from the priority
+// partition: the platform's WhatsApp number. Email codes keep their partition's sender.
+var priorityRouteChannels = []string{models.RouteTypeWhatsAppForm}
+
+// PriorityChannels keeps, in order, the channels of channels that the priority
+// partition carries.
+func PriorityChannels(channels []string) []string {
+	var out []string
+	for _, ch := range channels {
+		if slices.Contains(priorityRouteChannels, ch) {
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
 // routeNotification picks the send route: a sign-in code first tries the priority
 // partition's routes, everything else (and a code it cannot place) the
 // notification's own partition.
 func (event *NotificationOutRoute) routeNotification(ctx context.Context, n *models.Notification,
 	channelTypes []string) (*models.Route, string, bool, error) {
-	if event.priorityPartition != "" && n.OptOutExempt && n.RouteID == "" && n.PartitionID != event.priorityPartition {
+	priorityChannels := PriorityChannels(channelTypes)
+	if event.priorityPartition != "" && n.OptOutExempt && n.RouteID == "" && n.PartitionID != event.priorityPartition &&
+		len(priorityChannels) > 0 && (n.NotificationType == "" || slices.Contains(priorityChannels, n.NotificationType)) {
 		probe := *n
 		probe.PartitionID = event.priorityPartition
 		route, channel, fallback, err := routeWithChannelPreference(
 			repository.SystemScope(ctx, "platform route for a sign-in code"), event.routeRepo,
-			models.RouteModeTransmit, &probe, channelTypes)
+			models.RouteModeTransmit, &probe, priorityChannels)
 		switch {
 		case err == nil:
 			n.NotificationType = probe.NotificationType

@@ -57,6 +57,18 @@ func main() {
 
 	whatsAppCli := client.NewClient(&cfg, profileCli, settingsCli)
 
+	// Phone number ids are not secret: logged so an operator can check the deployed
+	// numbers (e.g. that the secret's default number is the expected one). Secrets are
+	// reported only as present or absent.
+	logger.WithFields(map[string]any{
+		"default_phone_number_id": cfg.PhoneNumberID,
+		"send_routes":             cfg.SendRoutes,
+		"receive_routes":          cfg.ReceiveRoutes,
+		"access_token_set":        cfg.AccessToken != "",
+		"app_secret_set":          cfg.AppSecret != "",
+		"verify_token_set":        cfg.VerifyToken != "",
+	}).Info("WhatsApp numbers configured")
+
 	senders := utility.NewSenderResolver(profileCli, time.Duration(cfg.SenderCacheTTLSeconds)*time.Second).
 		WithCreateLimit(cfg.SenderCreateLimitPerMinute)
 	webhook := handlers.NewWebhookServer(&cfg, notificationCli, whatsAppCli, senders)

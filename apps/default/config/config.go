@@ -34,9 +34,10 @@ type NotificationConfig struct {
 	// RoutingSweepMaxAge is the oldest release the routing sweeper acts on.
 	RoutingSweepMaxAge time.Duration `envDefault:"1h" env:"ROUTING_SWEEP_MAX_AGE"`
 	PriorityTemplates  []string      `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
-	// PriorityRoutePartitionID, when set, is the partition whose send routes carry the
-	// sign-in codes (PRIORITY_TEMPLATES sent by internal services) of every partition,
-	// e.g. the platform's WhatsApp number; a partition's own routes carry everything else.
+	// PriorityRoutePartitionID, when set, is the partition whose WhatsApp send routes
+	// carry the sign-in codes (PRIORITY_TEMPLATES sent by internal services) of every
+	// partition: the platform's WhatsApp number. Email codes, and everything else, use
+	// the sending partition's own routes.
 	PriorityRoutePartitionID string `envDefault:"" env:"PRIORITY_ROUTE_PARTITION_ID"`
 	// InboundProviderServices are the service accounts of the provider integrations
 	// (their service_name claim or client id) whose inbound messages may change a
