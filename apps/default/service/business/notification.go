@@ -263,6 +263,10 @@ func (nb *notificationBusiness) QueueOut(ctx context.Context, message *notificat
 		n.OptOutExempt = true
 	}
 
+	if err = n.ValidateFieldLengths(); err != nil {
+		return nil, withCause(connect.CodeInvalidArgument, err)
+	}
+
 	// The save handler writes the notification together with its initial status.
 	err = nb.eventsMan.Emit(ctx, events.NotificationSaveEvent, n)
 	if err != nil {
@@ -291,6 +295,10 @@ func (nb *notificationBusiness) QueueIn(ctx context.Context, message *notificati
 	}
 
 	n.LanguageID = language.GetID()
+
+	if err = n.ValidateFieldLengths(); err != nil {
+		return nil, withCause(connect.CodeInvalidArgument, err)
+	}
 
 	// Recorded before the save, so a failure is returned and the provider redelivers.
 	if err = nb.applyOptOutKeyword(ctx, n); err != nil {

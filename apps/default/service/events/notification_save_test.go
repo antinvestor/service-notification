@@ -17,6 +17,7 @@ import (
 	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/frametests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/stretchr/testify/require"
@@ -40,6 +41,8 @@ type saveRepos struct {
 	templates     repository.TemplateRepository
 	// migrate runs the service migrations again.
 	migrate func() error
+	// owner connects as the database owner, for schema changes.
+	owner pool.Pool
 }
 
 func (s *SaveOrderingSuite) createRepos(t *testing.T, depOpts *definition.DependencyOption) (context.Context, saveRepos) {
@@ -75,6 +78,7 @@ func (s *SaveOrderingSuite) createRepos(t *testing.T, depOpts *definition.Depend
 		migrate: func() error {
 			return repository.Migrate(ctx, svc.DatastoreManager(), "../../migrations/0001")
 		},
+		owner: svc.DatastoreManager().GetPool(ctx, datastore.DefaultMigrationPoolName),
 	}
 }
 

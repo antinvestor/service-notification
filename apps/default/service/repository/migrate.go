@@ -67,8 +67,28 @@ func addNotificationColumns(ctx context.Context, dbPool pool.Pool) error {
 				return fmt.Errorf("adding notification columns: %w", err)
 			}
 		}
-		return nil
+		return widenNotificationType(tx)
 	})
+}
+
+// widenNotificationType widens notification_type (once varchar(10)) to the model's
+// width, under the caller's lock timeout rather than in AutoMigrate. Widening a varchar
+// changes only the catalog, not the rows, so the ACCESS EXCLUSIVE lock is held briefly.
+func widenNotificationType(tx *gorm.DB) error {
+	var width *int
+	if err := tx.Raw(`SELECT character_maximum_length FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'notifications' AND column_name = 'notification_type'`).
+		Scan(&width).Error; err != nil {
+		return fmt.Errorf("reading notification_type width: %w", err)
+	}
+	if width == nil || *width >= models.MaxNotificationType {
+		return nil
+	}
+	stmt := fmt.Sprintf("ALTER TABLE notifications ALTER COLUMN notification_type TYPE varchar(%d)", models.MaxNotificationType)
+	if err := tx.Exec(stmt).Error; err != nil {
+		return fmt.Errorf("widening notification_type: %w", err)
+	}
+	return nil
 }
 
 const (
