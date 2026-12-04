@@ -148,7 +148,9 @@ type Notification struct {
 	LanguageID string `gorm:"type:varchar(50)"`
 	TemplateID string `gorm:"type:varchar(50)"`
 
-	NotificationType string `gorm:"type:varchar(10)"`
+	// NotificationType is the channel (email, sms, whatsapp…) or a producer's own label
+	// (billing sends "billing_document"); routing replaces a label with the channel.
+	NotificationType string `gorm:"type:varchar(64)"`
 	Message          string `gorm:"type:text"`
 	Payload          data.JSONMap
 
@@ -308,8 +310,18 @@ type NotificationStatus struct {
 // xid (frame derives created_at from ids): the notification's 4-byte timestamp, so it
 // sorts with the notification, followed by 8 bytes of a hash of the notification id.
 func InitialStatusID(notificationID string) string {
+	return derivedStatusID("initial-status:", notificationID)
+}
+
+// FailedSaveStatusID is the id of the failed status recorded for a notification that
+// could not be stored, derived like InitialStatusID so a redelivery records it once.
+func FailedSaveStatusID(notificationID string) string {
+	return derivedStatusID("failed-save:", notificationID)
+}
+
+func derivedStatusID(kind, notificationID string) string {
 	var raw [12]byte
-	sum := sha256.Sum256([]byte("initial-status:" + notificationID))
+	sum := sha256.Sum256([]byte(kind + notificationID))
 	copy(raw[:], sum[:])
 	if parent, err := xid.FromString(notificationID); err == nil {
 		copy(raw[:4], parent[:4])

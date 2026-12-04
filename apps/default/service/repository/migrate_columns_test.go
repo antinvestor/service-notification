@@ -6,6 +6,7 @@ import (
 	"time"
 
 	aconfig "github.com/antinvestor/service-notification/apps/default/config"
+	"github.com/antinvestor/service-notification/apps/default/service/models"
 	internaltests "github.com/antinvestor/service-notification/pkg/tests"
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/config"
@@ -94,5 +95,49 @@ func (s *MigrateColumnsSuite) Test_AttachmentsTrustedAddedUnderLockTimeout() {
 		require.Error(t, err, "gives up while the table is locked")
 		require.Less(t, time.Since(started), 30*time.Second, "bounded by the lock timeout")
 		require.False(t, columnExists(ctx, t, dbPool, "attachments_trusted"))
+	})
+}
+
+func columnWidth(ctx context.Context, t *testing.T, dbPool pool.Pool, name string) int {
+	t.Helper()
+	var width int
+	require.NoError(t, dbPool.DB(ctx, false).Raw(`SELECT coalesce(character_maximum_length, 0) FROM information_schema.columns
+		WHERE table_name = 'notifications' AND column_name = ?`, name).Scan(&width).Error)
+	return width
+}
+
+// notification_type was varchar(10); billing's "billing_document" did not fit. Migrate
+// widens it on an existing table (under the lock timeout, before AutoMigrate), keeps the
+// rows, and is a no-op once widened.
+func (s *MigrateColumnsSuite) Test_NotificationTypeWidenedOnExistingTable() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, dbPool := s.migrated(t, dep)
+		db := dbPool.DB(ctx, false)
+		require.Equal(t, models.MaxNotificationType, columnWidth(ctx, t, dbPool, "notification_type"), "fresh database")
+
+		// A table created before the fix.
+		require.NoError(t, db.Exec(`ALTER TABLE notifications ALTER COLUMN notification_type TYPE varchar(10)`).Error)
+		require.NoError(t, db.Exec(`INSERT INTO notifications (id, notification_type) VALUES ('old-row', 'email')`).Error)
+
+		require.NoError(t, addNotificationColumns(ctx, dbPool))
+		require.Equal(t, models.MaxNotificationType, columnWidth(ctx, t, dbPool, "notification_type"))
+		var kept string
+		require.NoError(t, db.Raw(`SELECT notification_type FROM notifications WHERE id = 'old-row'`).Scan(&kept).Error)
+		require.Equal(t, "email", kept)
+		require.NoError(t, db.Exec(`INSERT INTO notifications (id, notification_type) VALUES ('billing', 'billing_document')`).Error)
+
+		require.NoError(t, addNotificationColumns(ctx, dbPool), "idempotent")
+		require.Equal(t, models.MaxNotificationType, columnWidth(ctx, t, dbPool, "notification_type"))
+	})
+}
+
+// The lengths Send validates match the migrated columns, so a value that passes
+// validation always fits and one that fails never would.
+func (s *MigrateColumnsSuite) Test_NotificationFieldLimitsMatchColumns() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, dbPool := s.migrated(t, dep)
+		for column, limit := range models.NotificationColumnLimits() {
+			require.Equal(t, limit, columnWidth(ctx, t, dbPool, column), column)
+		}
 	})
 }

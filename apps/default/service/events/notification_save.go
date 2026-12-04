@@ -3,14 +3,20 @@ package events
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/events"
+	"github.com/pitabwire/frame/v3/queue"
 	"github.com/pitabwire/util"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // NotificationSaveEvent is the event name for saving notification records
@@ -81,6 +87,11 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 	defer logger.Release()
 	logger.Debug("event handler started")
 
+	// A notification that cannot fit its columns fails the same way on every delivery.
+	if err := notification.ValidateFieldLengths(); err != nil {
+		return e.failPermanently(ctx, logger, notification, err)
+	}
+
 	// The initial status is written before the notification so that routing, which starts
 	// once the notification exists, always finds a status to build on.
 	initial := models.NewInitialStatus(notification)
@@ -88,6 +99,8 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 	switch {
 	case err == nil:
 		recordStatusMetrics(ctx, notification, initial)
+	case isPermanentDataError(err):
+		return e.failPermanently(ctx, logger, notification, err)
 	case !data.ErrorIsDuplicateKey(err):
 		logger.WithError(err).Error("could not save initial status to db")
 		return err
@@ -100,6 +113,9 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 
 	err = e.notificationRepo.Create(ctx, notification)
 	if err != nil {
+		if isPermanentDataError(err) {
+			return e.failPermanently(ctx, logger, notification, err)
+		}
 		if !data.ErrorIsDuplicateKey(err) {
 			logger.WithError(err).Error("could not save to db")
 			return err
@@ -147,6 +163,84 @@ func (e *NotificationSave) Execute(ctx context.Context, payload any) error {
 
 	logger.Debug("event handler completed successfully")
 	return nil
+}
+
+// isPermanentDataError reports a database error the same row hits on every attempt:
+// Postgres class 22, data exception (a value too long for its column, invalid text).
+func isPermanentDataError(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, "22")
+}
+
+// failPermanently records a save that can never succeed, as a failed status (counted in
+// the failure metric) and an error log carrying its ids, then returns an error wrapping
+// queue.ErrNotRetryable so the message is not redelivered. If the failed status cannot
+// be written for a transient reason, that error is returned instead and the save is
+// retried, so the failure is never lost.
+func (e *NotificationSave) failPermanently(ctx context.Context, logger *util.LogEntry,
+	n *models.Notification, cause error) error {
+	// Metrics label by channel; a type that failed validation must not mint a series.
+	labelled := *n
+	if utf8.RuneCountInString(labelled.NotificationType) > models.MaxNotificationType {
+		labelled.NotificationType = invalidChannel
+	}
+
+	logger.WithError(cause).WithFields(map[string]any{
+		"transient_id":      n.TransientID,
+		"notification_type": truncateRunes(n.NotificationType, models.MaxNotificationType),
+		"tenant_id":         n.TenantID,
+		"partition_id":      n.PartitionID,
+	}).Error("notification can not be stored; failing it permanently")
+
+	// The status columns are as narrow as the notification's; an over-long id is cut so
+	// the failure is still recorded.
+	failed := &models.NotificationStatus{
+		NotificationID: truncateRunes(n.GetID(), statusIDWidth),
+		TransientID:    truncateRunes(n.TransientID, statusIDWidth),
+		State:          int32(commonv1.STATE_INACTIVE),
+		Status:         int32(commonv1.STATUS_FAILED),
+		Extra: data.JSONMap{
+			"error": cause.Error(),
+			"step":  saveFailedStep,
+		},
+	}
+	failed.ID = models.FailedSaveStatusID(n.GetID())
+	failed.TenantID = n.TenantID
+	failed.PartitionID = n.PartitionID
+	failed.AccessID = n.AccessID
+
+	err := e.notificationStatusRepo.Create(ctx, failed)
+	switch {
+	case err == nil:
+		recordStatusMetrics(ctx, &labelled, failed)
+	case data.ErrorIsDuplicateKey(err):
+		// Recorded by an earlier delivery.
+	case isPermanentDataError(err):
+		// The ids themselves do not fit; the error log above is the record.
+		logger.WithError(err).Error("could not record the failed status either")
+		notificationsFailedTotal.Add(ctx, 1,
+			attribute.String("channel", notificationChannel(&labelled)), attribute.String("reason", saveFailedStep))
+	default:
+		logger.WithError(err).Warn("could not record the failed status; retrying the save")
+		return err
+	}
+	return fmt.Errorf("save notification %s: %w: %w", n.GetID(), queue.ErrNotRetryable, cause)
+}
+
+const (
+	// saveFailedStep marks the status of a notification that could not be stored.
+	saveFailedStep = "save_failed"
+	// invalidChannel labels the metrics of a notification whose type is not storable.
+	invalidChannel = "invalid"
+	// statusIDWidth is the width of notification_statuses.notification_id and transient_id.
+	statusIDWidth = 50
+)
+
+func truncateRunes(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
 }
 
 // emitRouting emits the routing step of a claimed notification.
