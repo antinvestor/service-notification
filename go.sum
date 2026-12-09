@@ -56,8 +56,8 @@ github.com/BurntSushi/toml v1.6.0 h1:dRaEfpa2VI55EwlIW72hMRHdWouJeRF7TPYhI+AUQjk
 github.com/BurntSushi/toml v1.6.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
 github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyUc+g=
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
-github.com/antinvestor/common/v3 v3.0.1 h1:AAJAdcZflGG9WcycGUvA5KJofp6SYTlmiYKx2NstQ6k=
-github.com/antinvestor/common/v3 v3.0.1/go.mod h1:Txw0RDYRpg6NWQ+xhKr+QYp26bxOIUjHNS8MJU5jNk4=
+github.com/antinvestor/common/v3 v3.0.2 h1:8iUxgjReK+oyx7NFC8wJRAPzyO0tDwJVF0Azd17yy54=
+github.com/antinvestor/common/v3 v3.0.2/go.mod h1:YmeYmQGJET2/eKVR57jCHyRRKXy4GdiiHu7XC3tlPJ8=
 github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op h1:TfLnk/It42eZEgaWL/e+xBKBAhX9ru4mRn2+0Xeukmc=
 github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op/go.mod h1:FQyySiasQQM8735Ddel3MRojmy4dA1IqCeyJ5jmPMbI=
 github.com/antlr4-go/antlr/v4 v4.13.1 h1:SqQKkuVZ+zWkMMNkjy5FZe5mr5WURWnlpmOuzYWrPrQ=
@@ -260,8 +260,8 @@ github.com/pandatix/go-abnf v0.5.5 h1:EXex5KkRQx4Dm6GnpAcQnIMBs9KiK0uf8p/wq+4t9P
 github.com/pandatix/go-abnf v0.5.5/go.mod h1:AE0KD3/VNoCjGzc1gqetRKshbI4SYErXQ/8kPenR5mc=
 github.com/panjf2000/ants/v2 v2.12.1 h1:BWvU2wHpyXWxhhNXsGB6JXLCNbshyLd1QxvoAmZnu10=
 github.com/panjf2000/ants/v2 v2.12.1/go.mod h1:tSQuaNQ6r6NRhPt+IZVUevvDyFMTs+eS4ztZc52uJTY=
-github.com/pitabwire/frame/v3 v3.0.7 h1:wqtYWUpFHI5sFV6kQCrYOPx228NS5bzocH9b9M6ZR8g=
-github.com/pitabwire/frame/v3 v3.0.7/go.mod h1:6+7Azq1Py4t0Bw+rFA2qUaxgBt+i907aLXQvEEH5l94=
+github.com/pitabwire/frame/v3 v3.0.8 h1:O4VX2bWwE99wCcymtARA21WwTcmFbsYqrYisXHsJ/0U=
+github.com/pitabwire/frame/v3 v3.0.8/go.mod h1:mV2gshoDN66uhQCnMlPA3PNDzHVNcnfWkbeY1y19TMA=
 github.com/pitabwire/natspubsub v0.8.6 h1:eM/5ZvzUABH7pEsYulzyEtTG+9mHvbaF9TLYrPRrR8U=
 github.com/pitabwire/natspubsub v0.8.6/go.mod h1:0PwXI18GL7f35S7UYdc94si45Awax9VeetgVn3TJOTk=
 github.com/pitabwire/util v0.9.1 h1:V8Ag8TNGXoLztuTCbItj67MmQSS+ObEPzQipUCo2NKY=
