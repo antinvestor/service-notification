@@ -124,3 +124,91 @@ func TestResolveWithoutCache(t *testing.T) {
 	}
 	require.Equal(t, int32(3), stub.calls.Load())
 }
+
+// secretSettingsStub is a settings service with ResolveSecret: secret holds
+// values only ResolveSecret returns (Get refuses them, as settings does for
+// secret settings); resolveErr makes ResolveSecret fail.
+type secretSettingsStub struct {
+	settingsStub
+	secret       map[string]string
+	resolveErr   *connect.Error
+	resolveCalls atomic.Int32
+}
+
+func (s *secretSettingsStub) ResolveSecret(
+	_ context.Context,
+	req *settingsv1.ResolveSecretRequest,
+) (*settingsv1.ResolveSecretResponse, error) {
+	s.resolveCalls.Add(1)
+	if s.resolveErr != nil {
+		return nil, s.resolveErr
+	}
+	value, ok := s.secret[req.GetKey().GetName()]
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, "setting not found")
+	}
+	return &settingsv1.ResolveSecretResponse{
+		Data: &settingsv1.SettingObject{Key: req.GetKey(), Value: value, Secret: true},
+	}, nil
+}
+
+func newSecretResolver(t *testing.T, stub *secretSettingsStub) *Resolver {
+	t.Helper()
+	mux := http.NewServeMux()
+	server := connect.NewServer()
+	settingsv1connect.RegisterSettingsServiceHandler(server, stub)
+	connecthttp.Mount(mux, server)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	cli := settingsv1connect.NewSettingsServiceClient(connect.NewClient(connecthttp.NewTransport(srv.Client(), srv.URL)))
+	return New(cli, "WhatsApp", "notification.whatsapp").WithTTL(0)
+}
+
+func TestResolveByName_ReadsSecretsThroughResolveSecret(t *testing.T) {
+	t.Parallel()
+	stub := &secretSettingsStub{secret: map[string]string{"route-1": `{"access_token":"tok"}`}}
+	r := newSecretResolver(t, stub)
+
+	values, err := r.ResolveByName(t.Context(), "route-1")
+	require.NoError(t, err)
+	require.Equal(t, "tok", values["access_token"])
+	require.Equal(t, int32(0), stub.calls.Load(), "Get is not used when ResolveSecret answers")
+}
+
+func TestResolveByName_ResolveSecretFallbacks(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		resolveErr *connect.Error
+		wantValue  string
+		wantErr    bool
+		wantGets   int32
+	}{
+		{name: "not granted falls back to Get",
+			resolveErr: connect.NewError(connect.CodePermissionDenied, "denied"), wantValue: "plain", wantGets: 1},
+		{name: "missing setting has no value", wantErr: true},
+		{name: "settings outage fails closed",
+			resolveErr: connect.NewError(connect.CodeUnavailable, "down"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			stub := &secretSettingsStub{
+				settingsStub: settingsStub{values: map[string]string{"route-1": `{"access_token":"plain"}`}},
+				secret:       map[string]string{},
+				resolveErr:   tt.resolveErr,
+			}
+			r := newSecretResolver(t, stub)
+
+			values, err := r.ResolveByName(t.Context(), "route-1")
+			require.Equal(t, tt.wantGets, stub.calls.Load())
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.wantValue, values["access_token"])
+		})
+	}
+}

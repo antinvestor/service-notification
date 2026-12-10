@@ -13,6 +13,7 @@ import (
 
 	"buf.build/gen/go/antinvestor/settingz/connectrpc/go/v2/settings/v1/settingsv1connect"
 	settingsv1 "buf.build/gen/go/antinvestor/settingz/protocolbuffers/go/settings/v1"
+	"connectrpc.com/connect/v2"
 	"github.com/antinvestor/service-notification/pkg/constants"
 )
 
@@ -87,19 +88,16 @@ func (r *Resolver) ResolveByName(ctx context.Context, name string) (map[string]s
 		return nil, fmt.Errorf("credentials for connection %q: no settings service", name)
 	}
 
-	resp, err := r.settingsCli.Get(ctx, &settingsv1.GetRequest{
-		Key: &settingsv1.Setting{
-			Name:     name,
-			Object:   r.object,
-			ObjectId: r.objectID,
-			Module:   r.object,
-		},
+	raw, err := r.fetch(ctx, &settingsv1.Setting{
+		Name:     name,
+		Object:   r.object,
+		ObjectId: r.objectID,
+		Module:   r.object,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("credentials for connection %q: %w", name, err)
 	}
 
-	raw := resp.GetData().GetValue()
 	if raw == "" {
 		return nil, fmt.Errorf("credentials for connection %q: setting has no value", name)
 	}
@@ -111,6 +109,34 @@ func (r *Resolver) ResolveByName(ctx context.Context, name string) (map[string]s
 
 	r.store(name, values)
 	return values, nil
+}
+
+// fetch reads a setting's value. Credentials are secret settings, whose value
+// only ResolveSecret returns (to an account granted setting_secret_read), so
+// it is tried first:
+//   - NotFound reads as an empty value;
+//   - Unimplemented (a settings service from before ResolveSecret) and
+//     PermissionDenied (an account not granted setting_secret_read) fall
+//     back to Get, which still serves non-secret settings;
+//   - any other error fails closed.
+func (r *Resolver) fetch(ctx context.Context, key *settingsv1.Setting) (string, error) {
+	resolved, err := r.settingsCli.ResolveSecret(ctx, &settingsv1.ResolveSecretRequest{Key: key})
+	if err == nil {
+		return resolved.GetData().GetValue(), nil
+	}
+	//nolint:exhaustive // every other code fails closed
+	switch connect.CodeOf(err) {
+	case connect.CodeNotFound:
+		return "", nil
+	case connect.CodeUnimplemented, connect.CodePermissionDenied:
+		resp, getErr := r.settingsCli.Get(ctx, &settingsv1.GetRequest{Key: key})
+		if getErr != nil {
+			return "", getErr
+		}
+		return resp.GetData().GetValue(), nil
+	default:
+		return "", err
+	}
 }
 
 // Forget drops a cached connection, for example after the provider rejected its token.
