@@ -198,3 +198,82 @@ func (s *NotificationOutRouteTestSuite) Test_ProfileOnlyRecipientRoutesByProfile
 		}
 	})
 }
+
+// A recipient addressed by a profile id that names no profile and a contact id (a payer
+// whose profile does not exist, e.g. a contact created by an integration) is routed by
+// the contact; without a contact it fails as before.
+func (s *NotificationOutRouteTestSuite) Test_UnknownProfileFallsBackToContact() {
+	profiles := map[string]*profilev1.ProfileObject{
+		"p-real": {Id: "p-real", Contacts: []*profilev1.ContactObject{
+			{Id: "c-real-mail", Type: profilev1.ContactType_EMAIL, Detail: "r@example.com", Verified: true},
+		}},
+	}
+	byContact := map[string]*profilev1.ProfileObject{
+		// An unlinked contact comes back as a synthetic profile without an id.
+		"c-payer-phone": {Contacts: []*profilev1.ContactObject{
+			{Id: "c-payer-phone", Type: profilev1.ContactType_MSISDN, Detail: "+254700000009", Verified: true},
+		}},
+	}
+
+	tests := []struct {
+		name        string
+		profileID   string
+		contactID   string
+		wantStep    string
+		wantError   string
+		wantRoute   string
+		wantChannel string
+	}{
+		{name: "unknown profile, unlinked contact: routed by the contact",
+			profileID: "zz-synthetic-payer", contactID: "c-payer-phone",
+			wantStep: "routed_for_queue", wantRoute: seededSMSRouteID, wantChannel: models.RouteTypeSMSForm},
+		{name: "unknown profile, no contact: fails at the profile lookup",
+			profileID: "zz-synthetic-payer",
+			wantStep:  "lookup_profile_by_id", wantError: "profile not found"},
+		{name: "unknown profile, unknown contact: fails at the contact lookup",
+			profileID: "zz-synthetic-payer", contactID: "c-missing",
+			wantStep: "lookup_profile_by_contact", wantError: "profile not found for contact"},
+		{name: "real profile with a contact id still uses the profile",
+			profileID: "p-real", contactID: "c-real-mail",
+			wantStep: "routed_for_queue", wantRoute: seededMailRouteID, wantChannel: models.RouteTypeEmailForm},
+	}
+
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, notificationRepo, routeRepo, optOutRepo := s.createReposWithOptOuts(t, dep)
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				n := &models.Notification{RecipientProfileID: tt.profileID, RecipientContactID: tt.contactID, OutBound: true}
+				n.GenID(ctx)
+				n.TenantID = seededTenantID
+				n.PartitionID = seededPartitionID
+				require.NoError(t, notificationRepo.Create(ctx, n))
+
+				rec := &recordingEvents{}
+				handler := NewNotificationOutRoute(ctx, rec,
+					&profilesByID{profiles: profiles, byContact: byContact}, notificationRepo, routeRepo, optOutRepo)
+				id := n.GetID()
+				require.NoError(t, handler.Execute(ctx, &id))
+
+				statuses := rec.statuses()
+				require.Len(t, statuses, 1)
+				require.Equal(t, tt.wantStep, statuses[0].Extra["step"])
+
+				saved, err := notificationRepo.GetByID(ctx, id)
+				require.NoError(t, err)
+				if tt.wantError != "" {
+					require.Equal(t, int32(commonv1.STATUS_FAILED), statuses[0].Status)
+					require.Equal(t, tt.wantError, statuses[0].Extra["error"])
+					require.Empty(t, saved.RouteID)
+					require.Empty(t, rec.emitted[NotificationOutQueueEvent])
+					return
+				}
+				require.Equal(t, int32(commonv1.STATUS_QUEUED), statuses[0].Status)
+				require.Equal(t, tt.wantRoute, saved.RouteID)
+				require.Equal(t, tt.contactID, saved.RecipientContactID)
+				require.Equal(t, tt.wantChannel, saved.NotificationType)
+				require.Len(t, rec.emitted[NotificationOutQueueEvent], 1)
+			})
+		}
+	})
+}
