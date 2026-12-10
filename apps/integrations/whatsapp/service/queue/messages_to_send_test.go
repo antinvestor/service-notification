@@ -17,6 +17,7 @@ import (
 	"github.com/antinvestor/service-notification/pkg/events"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 type recordingEmitter struct {
@@ -117,6 +118,52 @@ func TestHandlePermanentFailureWithFallback(t *testing.T) {
 	require.Equal(t, "sms", extras["fallback_channel"])
 	require.Equal(t, "tr1", extras["fbtrace_id"])
 	require.Equal(t, float64(131026), extras["error_code"])
+}
+
+func TestHandleFallbackCodes(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		body string
+		code float64
+	}{
+		{name: "free-form outside the 24h window", body: `{"error":{"message":"Re-engagement message","code":131047}}`, code: 131047},
+		{name: "template not approved or missing", body: `{"error":{"message":"Template name does not exist","code":132001}}`, code: 132001},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			worker, emitter := newWorker(t, http.StatusBadRequest, tt.body)
+
+			require.NoError(t, worker.Handle(context.Background(), headers, encoded(t, sampleNotification())))
+
+			update := emitter.last(t)
+			require.Equal(t, commonv1.STATUS_FAILED, update.GetStatus())
+			extras := update.GetExtras().AsMap()
+			require.Equal(t, "sms", extras["fallback_channel"], "the core retries the message on another channel")
+			require.Equal(t, tt.code, extras["error_code"])
+		})
+	}
+}
+
+// A template whose parameters are not in the payload is never sent to Meta (it would be
+// rejected); the failure still names a fallback channel so the message is not lost.
+func TestHandleUnusableTemplateFallsBack(t *testing.T) {
+	t.Parallel()
+	worker, emitter := newWorker(t, http.StatusOK, `{"messages":[{"id":"wamid.NEVER"}]}`)
+
+	n := sampleNotification()
+	extras, err := structpb.NewStruct(map[string]any{
+		client.ExtraKeyTemplate: `{"name":"stawi_pass_ending","params":["plan_name"]}`,
+	})
+	require.NoError(t, err)
+	n.Extras = extras
+	require.NoError(t, worker.Handle(context.Background(), headers, encoded(t, n)))
+
+	update := emitter.last(t)
+	require.Equal(t, commonv1.STATUS_FAILED, update.GetStatus())
+	require.Equal(t, "sms", update.GetExtras().AsMap()["fallback_channel"])
+	require.Contains(t, update.GetExtras().AsMap()["error"], "plan_name")
 }
 
 func TestHandlePermanentFailureWithoutFallback(t *testing.T) {

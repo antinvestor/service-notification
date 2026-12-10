@@ -99,6 +99,9 @@ func (ms *messageToSend) reportFailure(ctx context.Context, log *util.LogEntry, 
 		if sendErr.Credential() {
 			log.WithError(err).Error("WhatsApp credentials rejected, operator attention required")
 		}
+	} else if errors.Is(err, client.ErrTemplateUnusable) {
+		// Meta would reject this template, so another channel carries the message.
+		extras["fallback_channel"] = client.FallbackChannel
 	}
 
 	log.WithError(err).Error("WhatsApp delivery failed permanently")

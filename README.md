@@ -52,7 +52,8 @@ the partition (`routes` table: `mode` tx/rx/trx, `route_type` email/sms/whatsapp
 
 When an integration cannot deliver on its channel it may report `STATUS_FAILED` with the
 extra `fallback_channel`; the service then sends one child notification (`parent_id` set)
-over that channel.
+over that channel. A failed WhatsApp send goes to the recipient's email address first
+when their profile has one (see `apps/integrations/whatsapp/README.md`).
 
 Delivery reports from providers resolve notifications through the provider message id
 (`external_id`), so `StatusUpdate` accepts an `external_id` without an `id`.

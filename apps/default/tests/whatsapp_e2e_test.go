@@ -117,6 +117,8 @@ type metaGraph struct {
 	mu            sync.Mutex
 	sent          []map[string]any
 	notOnWhatsApp map[string]bool
+	// failCode makes sends to a number fail with that Meta error code.
+	failCode map[string]int
 }
 
 func (g *metaGraph) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -127,8 +129,14 @@ func (g *metaGraph) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.sent = append(g.sent, body)
 	n := len(g.sent)
 	unreachable := g.notOnWhatsApp[fmt.Sprint(body["to"])]
+	failCode := g.failCode[fmt.Sprint(body["to"])]
 	g.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
+	if failCode != 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = fmt.Fprintf(w, `{"error":{"message":"failure %d","code":%d}}`, failCode, failCode)
+		return
+	}
 	if unreachable {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":{"message":"Receiver is incapable of receiving this message","code":131026}}`))
@@ -239,7 +247,7 @@ func (s *WhatsAppE2ESuite) setupWith(t *testing.T, dep *definition.DependencyOpt
 	claims.Subject = "integration-whatsapp"
 	ctx = claims.ClaimsToContext(ctx)
 
-	env := &e2eEnv{ctx: ctx, res: res, graph: &metaGraph{notOnWhatsApp: map[string]bool{}}, sink: &rxSink{}}
+	env := &e2eEnv{ctx: ctx, res: res, graph: &metaGraph{notOnWhatsApp: map[string]bool{}, failCode: map[string]int{}}, sink: &rxSink{}}
 	qMan := svc.QueueManager()
 	suffix := strings.ToLower(util.RandomAlphaNumericString(8))
 
@@ -519,12 +527,22 @@ func (s *WhatsAppE2ESuite) Test_SendTimeNotOnWhatsAppFallsBackToSMS() {
 
 func findChildOf(t *testing.T, env *e2eEnv, parentID string) *models.Notification {
 	t.Helper()
+	// require.Never may still be polling when the test ends and its context is cancelled.
+	if env.ctx.Err() != nil {
+		return nil
+	}
 	query := data.NewSearchQuery(data.WithSearchFiltersAndByValue(map[string]any{"parent_id = ?": parentID}))
 	results, err := env.res.NotificationRepo.Search(env.ctx, query)
+	if err != nil && env.ctx.Err() != nil {
+		return nil
+	}
 	require.NoError(t, err)
 	for {
 		res, ok := results.ReadResult(env.ctx)
 		if !ok {
+			return nil
+		}
+		if res.IsError() && env.ctx.Err() != nil {
 			return nil
 		}
 		require.False(t, res.IsError(), "search failed: %v", res.Error())
@@ -574,6 +592,186 @@ func (s *WhatsAppE2ESuite) Test_KeywordsAcrossPartitions() {
 		optOuts, err = env.res.OptOutRepo.OptedOut(env.ctx, contactID)
 		require.NoError(t, err)
 		require.False(t, optOuts.Has(contactID, "whatsapp"))
+	})
+}
+
+// addEmailRoute deploys an email provider in the e2e partition.
+func (env *e2eEnv) addEmailRoute(t *testing.T) {
+	t.Helper()
+	route := &models.Route{Name: "email tx", Mode: models.RouteModeTransmit, RouteType: models.RouteTypeEmailForm,
+		Uri: "mem://email-tx-" + strings.ToLower(util.RandomAlphaNumericString(8))}
+	route.GenID(env.ctx)
+	route.TenantID, route.PartitionID = e2eTenantID, e2ePartitionID
+	require.NoError(t, env.res.RouteRepo.Create(repository.SystemScope(env.ctx, "e2e routes"), route))
+}
+
+// removeSMSRoutes takes the SMS provider away (the Stawi CV partition has none).
+func (env *e2eEnv) removeSMSRoutes(t *testing.T) {
+	t.Helper()
+	system := repository.SystemScope(env.ctx, "test: no sms provider")
+	smsRoutes, err := env.res.RouteRepo.GetByModeTypeAndPartitionID(system, models.RouteModeTransmit, models.RouteTypeSMSForm, e2ePartitionID)
+	require.NoError(t, err)
+	for _, r := range smsRoutes {
+		require.NoError(t, env.res.RouteRepo.Delete(system, r.GetID()))
+	}
+}
+
+// A WhatsApp send Meta refuses because the template is missing or not approved
+// (132001), or because a free-form message fell outside the 24-hour window (131047),
+// goes to the recipient's email address when their profile has one, even with an SMS
+// provider deployed, and the parent's status says where it went.
+func (s *WhatsAppE2ESuite) Test_UndeliverableWhatsAppFallsBackToEmail() {
+	tests := []struct {
+		name   string
+		number string
+		code   int
+		noSMS  bool
+	}{
+		{name: "template not approved", number: "254722000031", code: 132001},
+		{name: "outside the 24h window", number: "254722000032", code: 131047},
+		{name: "outside the 24h window without an SMS provider", number: "254722000033", code: 131047, noSMS: true},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+				env := s.setup(t, dep)
+				env.addEmailRoute(t)
+				if tt.noSMS {
+					env.removeSMSRoutes(t)
+				}
+				env.graph.mu.Lock()
+				env.graph.failCode[tt.number] = tt.code
+				env.graph.mu.Unlock()
+
+				wamid := fmt.Sprintf("wamid.IN-EMAIL-%d", tt.code)
+				env.postWebhook(t, inboundText(tt.number, wamid, "hi"))
+				phoneID := env.waitInbound(t, wamid).GetSource().GetContactId()
+				emailID := GiveStubContactEmail(t, phoneID)
+
+				id := env.send(t, &notificationv1.Notification{
+					Recipient: &commonv1.ContactLink{ContactId: phoneID}, Type: "whatsapp", Data: "Your pass ends soon",
+				})
+				var parent *models.NotificationStatus
+				require.Eventually(t, func() bool {
+					parent = env.status(t, id)
+					return parent != nil && parent.Extra.GetString("fallback_sent_on") != ""
+				}, e2eWait, e2eTick, "the failure records its fallback: %v", env.status(t, id))
+				require.Equal(t, commonv1.STATUS_FAILED, commonv1.STATUS(parent.Status))
+				require.Equal(t, models.RouteTypeEmailForm, parent.Extra.GetString("fallback_sent_on"))
+				require.Equal(t, fmt.Sprint(tt.code), fmt.Sprint(parent.Extra["error_code"]))
+
+				child := waitChild(t, env, id)
+				require.Equal(t, models.RouteTypeEmailForm, child.NotificationType)
+				require.Equal(t, emailID, child.RecipientContactID, "the child is addressed to the email contact")
+				require.True(t, child.IsFallback())
+			})
+		})
+	}
+}
+
+// Without an email address the fallback is SMS, as before.
+func (s *WhatsAppE2ESuite) Test_TemplateNotApprovedWithoutEmailFallsBackToSMS() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		env := s.setup(t, dep)
+		env.addEmailRoute(t)
+		const number = "254722000034"
+		env.graph.mu.Lock()
+		env.graph.failCode[number] = 132001
+		env.graph.mu.Unlock()
+		env.postWebhook(t, inboundText(number, "wamid.IN-NOEMAIL", "hi"))
+		in := env.waitInbound(t, "wamid.IN-NOEMAIL")
+
+		id := env.send(t, &notificationv1.Notification{
+			Recipient: &commonv1.ContactLink{ContactId: in.GetSource().GetContactId()}, Type: "whatsapp", Data: "Hello",
+		})
+		child := waitChild(t, env, id)
+		require.Equal(t, models.RouteTypeSMSForm, child.NotificationType)
+		require.Equal(t, in.GetSource().GetContactId(), child.RecipientContactID)
+	})
+}
+
+// A sign-in code stays on the phone (SMS) even when the profile has an email address,
+// and an email address that opted out of email is not used: both fall back to SMS.
+func (s *WhatsAppE2ESuite) Test_FallbackSkipsEmailForSignInCodesAndOptOuts() {
+	tests := []struct {
+		name     string
+		number   string
+		signIn   bool
+		optedOut bool
+	}{
+		{name: "sign-in code", number: "254722000036", signIn: true},
+		{name: "email opted out", number: "254722000037", optedOut: true},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+				env := s.setup(t, dep)
+				env.addEmailRoute(t)
+				env.graph.mu.Lock()
+				env.graph.failCode[tt.number] = 132001
+				env.graph.mu.Unlock()
+				wamid := "wamid.IN-SKIP-" + tt.number
+				env.postWebhook(t, inboundText(tt.number, wamid, "hi"))
+				phoneID := env.waitInbound(t, wamid).GetSource().GetContactId()
+				emailID := GiveStubContactEmail(t, phoneID)
+				if tt.optedOut {
+					require.NoError(t, env.res.OptOutRepo.OptOut(env.ctx, emailID, models.RouteTypeEmailForm, "stop", "test"))
+				}
+
+				n := &notificationv1.Notification{
+					Recipient: &commonv1.ContactLink{ContactId: phoneID}, Type: "whatsapp", Data: "Hello",
+				}
+				if tt.signIn {
+					tdata, err := structpb.NewStruct(map[string]any{"text": "Your code is {{.code}}"})
+					require.NoError(t, err)
+					_, err = env.res.NotificationBusiness.TemplateSave(env.ctx, &notificationv1.TemplateSaveRequest{
+						Name: "template.profilev1.contact.verification", LanguageCode: "en", Data: tdata})
+					require.NoError(t, err)
+					payload, err := structpb.NewStruct(map[string]any{"code": "482913"})
+					require.NoError(t, err)
+					n = &notificationv1.Notification{
+						Recipient: &commonv1.ContactLink{ContactId: phoneID}, Type: "whatsapp",
+						Template: "template.profilev1.contact.verification", Payload: payload,
+					}
+				}
+				id := env.send(t, n)
+				child := waitChild(t, env, id)
+				require.Equal(t, models.RouteTypeSMSForm, child.NotificationType)
+				require.Equal(t, phoneID, child.RecipientContactID)
+			})
+		})
+	}
+}
+
+// When the fallback fails too, the parent's status says no channel delivered it.
+func (s *WhatsAppE2ESuite) Test_FailedFallbackMarksParentUndeliverable() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		env := s.setup(t, dep)
+		env.addEmailRoute(t)
+		const number = "254722000035"
+		env.graph.mu.Lock()
+		env.graph.failCode[number] = 131047
+		env.graph.mu.Unlock()
+		env.postWebhook(t, inboundText(number, "wamid.IN-FBFAIL", "hi"))
+		phoneID := env.waitInbound(t, "wamid.IN-FBFAIL").GetSource().GetContactId()
+		GiveStubContactEmail(t, phoneID)
+
+		id := env.send(t, &notificationv1.Notification{
+			Recipient: &commonv1.ContactLink{ContactId: phoneID}, Type: "whatsapp", Data: "Hello",
+		})
+		child := waitChild(t, env, id)
+		env.waitStatus(t, child.GetID(), commonv1.STATUS_IN_PROCESS)
+
+		_, err := env.notifCli.StatusUpdate(env.ctx, &commonv1.StatusUpdateRequest{
+			Id: child.GetID(), State: commonv1.STATE_INACTIVE, Status: commonv1.STATUS_FAILED,
+		})
+		require.NoError(t, err)
+
+		require.Eventually(t, func() bool {
+			st := env.status(t, id)
+			return st != nil && st.Extra.GetString(events.StatusExtraFallbackFailed) == models.RouteTypeEmailForm &&
+				st.Extra.GetString(events.StatusExtraDeliveryError) == events.DeliveryErrorUnreachable
+		}, e2eWait, e2eTick, "the parent says every channel failed: %v", env.status(t, id))
 	})
 }
 

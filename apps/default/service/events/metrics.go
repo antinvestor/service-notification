@@ -35,6 +35,10 @@ var (
 		"notifications_failed_total",
 		"Notifications that failed processing or delivery",
 	)
+	notificationsUndeliverableTotal = businessMetrics.Counter(
+		"notifications_undeliverable_total",
+		"Outbound notifications no channel could deliver: the original channel failed and no fallback could carry it, or the fallback failed too",
+	)
 	notificationsSendDuration = businessMetrics.Histogram(
 		"notifications_send_duration_ms",
 		"Time from notification creation to dispatch on a delivery route",
@@ -92,4 +96,17 @@ func recordStatusMetrics(ctx context.Context, n *models.Notification, nStatus *m
 	default:
 		// Other statuses are not lifecycle transitions we report on.
 	}
+}
+
+// Reasons a notification is counted as undeliverable.
+const (
+	undeliverableNoFallbackRoute = "no_fallback_route"
+	undeliverableFallbackFailed  = "fallback_failed"
+)
+
+// recordUndeliverable counts a message that reached no channel, so monitoring can alert
+// on it: channel is the channel that failed last.
+func recordUndeliverable(ctx context.Context, n *models.Notification, reason string) {
+	notificationsUndeliverableTotal.Add(ctx, 1,
+		attribute.String("channel", notificationChannel(n)), attribute.String("reason", reason))
 }

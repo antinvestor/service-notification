@@ -169,14 +169,14 @@ func buildMessage(ctx context.Context, to string, notification *notificationv1.N
 	if raw, ok := extras[ExtraKeyTemplate].(string); ok && raw != "" {
 		var def TemplateDefinition
 		if err := json.Unmarshal([]byte(raw), &def); err != nil {
-			return nil, "", fmt.Errorf("invalid whatsapp template definition: %w", err)
+			return nil, "", fmt.Errorf("%w: invalid definition: %w", ErrTemplateUnusable, err)
 		}
 		if def.Name == "" {
-			return nil, "", errors.New("whatsapp template definition has no name")
+			return nil, "", fmt.Errorf("%w: definition has no name", ErrTemplateUnusable)
 		}
 		body, err := templateMessage(to, def, notification)
 		if err != nil {
-			return nil, "", err
+			return nil, "", fmt.Errorf("%w: %s: %w", ErrTemplateUnusable, def.Name, err)
 		}
 		return body, def.Name, nil
 	}

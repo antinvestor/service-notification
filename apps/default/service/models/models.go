@@ -474,6 +474,12 @@ const StatusExtraFallbackChannel = "fallback_channel"
 // child notification created for the fallback channel.
 const StatusExtraFallbackNotificationID = "fallback_notification_id"
 
+// IsFallback reports whether n is the fallback child NewFallbackNotification built for
+// its parent (and not, for example, a reply to an inbound message).
+func (n *Notification) IsFallback() bool {
+	return n.ParentID != "" && n.GetID() == utility.DeterministicID("fb", n.ParentID)
+}
+
 // NewFallbackNotification builds the child notification that retries a failed outbound
 // parent on the given channel. It copies the parties, content and partition scope, links
 // back through ParentID and is released immediately so it routes without another release.
