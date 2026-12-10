@@ -272,7 +272,9 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 
 // recipientProfile loads the recipient's profile: by profile id, else by contact id (an
 // unlinked contact comes back as a synthetic profile without an id holding just that
-// contact). done reports that the notification was failed and routing stops.
+// contact). A profile id that names no profile falls back to the contact id when one is
+// given: a caller may address a payer by both, and a contact need not have a profile.
+// done reports that the notification was failed and routing stops.
 func (event *NotificationOutRoute) recipientProfile(ctx context.Context, logger *util.LogEntry,
 	n *models.Notification) (profile *profilev1.ProfileObject, done bool, err error) {
 	fail := func(reason, step string) (*profilev1.ProfileObject, bool, error) {
@@ -289,14 +291,19 @@ func (event *NotificationOutRoute) recipientProfile(ctx context.Context, logger 
 
 	if n.RecipientProfileID != "" {
 		p, profileErr := event.profileCli.GetById(ctx, &profilev1.GetByIdRequest{Id: n.RecipientProfileID})
-		if profileErr != nil {
+		switch {
+		case profileErr == nil:
+			return p.GetData(), false, nil
+		case !frame.ErrorIsNotFound(profileErr):
 			logger.WithError(profileErr).Error("could not get profile by id")
-			if frame.ErrorIsNotFound(profileErr) {
-				return fail("profile not found", "lookup_profile_by_id")
-			}
 			return nil, false, profileErr
+		case n.RecipientContactID == "":
+			logger.WithError(profileErr).Error("could not get profile by id")
+			return fail("profile not found", "lookup_profile_by_id")
+		default:
+			logger.WithField("recipient_profile_id", n.RecipientProfileID).
+				Info("recipient profile not found; routing by the recipient contact")
 		}
-		return p.GetData(), false, nil
 	}
 
 	if n.RecipientContactID == "" {
