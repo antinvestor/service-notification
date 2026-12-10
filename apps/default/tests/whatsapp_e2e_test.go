@@ -527,12 +527,22 @@ func (s *WhatsAppE2ESuite) Test_SendTimeNotOnWhatsAppFallsBackToSMS() {
 
 func findChildOf(t *testing.T, env *e2eEnv, parentID string) *models.Notification {
 	t.Helper()
+	// require.Never may still be polling when the test ends and its context is cancelled.
+	if env.ctx.Err() != nil {
+		return nil
+	}
 	query := data.NewSearchQuery(data.WithSearchFiltersAndByValue(map[string]any{"parent_id = ?": parentID}))
 	results, err := env.res.NotificationRepo.Search(env.ctx, query)
+	if err != nil && env.ctx.Err() != nil {
+		return nil
+	}
 	require.NoError(t, err)
 	for {
 		res, ok := results.ReadResult(env.ctx)
 		if !ok {
+			return nil
+		}
+		if res.IsError() && env.ctx.Err() != nil {
 			return nil
 		}
 		require.False(t, res.IsError(), "search failed: %v", res.Error())
@@ -678,6 +688,59 @@ func (s *WhatsAppE2ESuite) Test_TemplateNotApprovedWithoutEmailFallsBackToSMS() 
 		require.Equal(t, models.RouteTypeSMSForm, child.NotificationType)
 		require.Equal(t, in.GetSource().GetContactId(), child.RecipientContactID)
 	})
+}
+
+// A sign-in code stays on the phone (SMS) even when the profile has an email address,
+// and an email address that opted out of email is not used: both fall back to SMS.
+func (s *WhatsAppE2ESuite) Test_FallbackSkipsEmailForSignInCodesAndOptOuts() {
+	tests := []struct {
+		name     string
+		number   string
+		signIn   bool
+		optedOut bool
+	}{
+		{name: "sign-in code", number: "254722000036", signIn: true},
+		{name: "email opted out", number: "254722000037", optedOut: true},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+				env := s.setup(t, dep)
+				env.addEmailRoute(t)
+				env.graph.mu.Lock()
+				env.graph.failCode[tt.number] = 132001
+				env.graph.mu.Unlock()
+				wamid := "wamid.IN-SKIP-" + tt.number
+				env.postWebhook(t, inboundText(tt.number, wamid, "hi"))
+				phoneID := env.waitInbound(t, wamid).GetSource().GetContactId()
+				emailID := GiveStubContactEmail(t, phoneID)
+				if tt.optedOut {
+					require.NoError(t, env.res.OptOutRepo.OptOut(env.ctx, emailID, models.RouteTypeEmailForm, "stop", "test"))
+				}
+
+				n := &notificationv1.Notification{
+					Recipient: &commonv1.ContactLink{ContactId: phoneID}, Type: "whatsapp", Data: "Hello",
+				}
+				if tt.signIn {
+					tdata, err := structpb.NewStruct(map[string]any{"text": "Your code is {{.code}}"})
+					require.NoError(t, err)
+					_, err = env.res.NotificationBusiness.TemplateSave(env.ctx, &notificationv1.TemplateSaveRequest{
+						Name: "template.profilev1.contact.verification", LanguageCode: "en", Data: tdata})
+					require.NoError(t, err)
+					payload, err := structpb.NewStruct(map[string]any{"code": "482913"})
+					require.NoError(t, err)
+					n = &notificationv1.Notification{
+						Recipient: &commonv1.ContactLink{ContactId: phoneID}, Type: "whatsapp",
+						Template: "template.profilev1.contact.verification", Payload: payload,
+					}
+				}
+				id := env.send(t, n)
+				child := waitChild(t, env, id)
+				require.Equal(t, models.RouteTypeSMSForm, child.NotificationType)
+				require.Equal(t, phoneID, child.RecipientContactID)
+			})
+		})
+	}
 }
 
 // When the fallback fails too, the parent's status says no channel delivered it.

@@ -159,7 +159,7 @@ func (e *NotificationStatusSave) Execute(ctx context.Context, payload any) error
 		logger.Debug("event handler completed successfully")
 		return nil
 	}
-	if err = e.scheduleFallback(ctx, logger, n, nStatus, !isDuplicate); err != nil {
+	if err = e.scheduleFallback(ctx, logger, n, nStatus); err != nil {
 		return err
 	}
 
@@ -342,15 +342,14 @@ func (e *NotificationStatusSave) emailContact(ctx context.Context, logger *util.
 // a WhatsApp send, the recipient's email address when they have one, otherwise the
 // channel the integration nominated in the status extra (for example SMS when the
 // recipient has no WhatsApp account). Children never fall back again; a child that
-// fails marks its parent undeliverable. newStatus is false on a redelivered status, so
-// it is counted once.
+// fails marks its parent undeliverable.
 func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *util.LogEntry,
-	n *models.Notification, nStatus *models.NotificationStatus, newStatus bool) error {
+	n *models.Notification, nStatus *models.NotificationStatus) error {
 	if commonv1.STATUS(nStatus.Status) != commonv1.STATUS_FAILED || !n.OutBound {
 		return nil
 	}
 	if n.IsFallback() {
-		return e.markParentUndeliverable(ctx, logger, n, newStatus)
+		return e.markParentUndeliverable(ctx, logger, n)
 	}
 	if n.ParentID != "" {
 		return nil // a reply to an inbound message does not fall back
@@ -386,12 +385,15 @@ func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *u
 		// Nothing else can carry it (no email address and no SMS provider): the failure
 		// is final and names why, so the sender (e.g. the sign-in flow) can ask for
 		// another contact instead of waiting for a retry that will never come.
-		nStatus.Extra[StatusExtraDeliveryError] = DeliveryErrorUnreachable
-		nStatus.Extra["fallback_unavailable"] = strings.Join(unavailable, ",")
-		if _, err = e.notificationStatusRepo.SetExtra(ctx, nStatus.GetID(), nStatus.Extra); err != nil {
-			logger.WithError(err).Warn("could not record the final delivery error on the status")
+		already, mergeErr := e.mergeStatusExtra(ctx, nStatus.GetID(), StatusExtraDeliveryError, data.JSONMap{
+			StatusExtraDeliveryError: DeliveryErrorUnreachable,
+			"fallback_unavailable":   strings.Join(unavailable, ","),
+		})
+		if mergeErr != nil {
+			logger.WithError(mergeErr).Error("could not record the final delivery error on the status")
+			return mergeErr
 		}
-		if newStatus {
+		if !already {
 			recordUndeliverable(ctx, n, undeliverableNoFallbackRoute)
 		}
 		logger.WithFields(map[string]any{"channel": n.NotificationType, "fallback_unavailable": unavailable,
@@ -416,15 +418,11 @@ func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *u
 		return err
 	}
 
-	nStatus.Extra[models.StatusExtraFallbackNotificationID] = child.GetID()
-	nStatus.Extra["fallback_sent_on"] = target.channel
-	// Not version-checked: a redelivered status payload carries version 0.
-	recorded, err := e.notificationStatusRepo.SetExtra(ctx, nStatus.GetID(), nStatus.Extra)
-	switch {
-	case err != nil:
+	if _, err = e.mergeStatusExtra(ctx, nStatus.GetID(), "", data.JSONMap{
+		models.StatusExtraFallbackNotificationID: child.GetID(),
+		"fallback_sent_on":                       target.channel,
+	}); err != nil {
 		logger.WithError(err).Warn("could not record fallback notification id on parent status")
-	case !recorded:
-		logger.Warn("parent status row not found while recording its fallback notification id")
 	}
 
 	logger.Info("scheduled delivery retry on fallback channel")
@@ -434,10 +432,7 @@ func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *u
 // markParentUndeliverable records on the parent's status that its fallback failed too,
 // so a caller reading the parent sees that no channel delivered the message.
 func (e *NotificationStatusSave) markParentUndeliverable(ctx context.Context, logger *util.LogEntry,
-	child *models.Notification, newStatus bool) error {
-	if newStatus {
-		recordUndeliverable(ctx, child, undeliverableFallbackFailed)
-	}
+	child *models.Notification) error {
 	logger = logger.WithFields(map[string]any{"parent_id": child.ParentID, "fallback_channel": child.NotificationType})
 	logger.Warn("fallback delivery failed: no channel delivered the message")
 
@@ -457,13 +452,42 @@ func (e *NotificationStatusSave) markParentUndeliverable(ctx context.Context, lo
 	if parentStatus == nil || commonv1.STATUS(parentStatus.Status) != commonv1.STATUS_FAILED {
 		return nil
 	}
-	if parentStatus.Extra == nil {
-		parentStatus.Extra = data.JSONMap{}
+	already, err := e.mergeStatusExtra(ctx, parentStatus.GetID(), StatusExtraFallbackFailed, data.JSONMap{
+		StatusExtraDeliveryError:  DeliveryErrorUnreachable,
+		StatusExtraFallbackFailed: child.NotificationType,
+	})
+	if err != nil {
+		logger.WithError(err).Error("could not record the failed fallback on the parent's status")
+		return err
 	}
-	parentStatus.Extra[StatusExtraDeliveryError] = DeliveryErrorUnreachable
-	parentStatus.Extra[StatusExtraFallbackFailed] = child.NotificationType
-	if _, err = e.notificationStatusRepo.SetExtra(ctx, parentStatus.GetID(), parentStatus.Extra); err != nil {
-		logger.WithError(err).Warn("could not record the failed fallback on the parent's status")
+	if !already {
+		recordUndeliverable(ctx, child, undeliverableFallbackFailed)
 	}
 	return nil
+}
+
+// mergeStatusExtra adds updates to the stored extra of status id, keeping the keys
+// already there (a late redelivery of the parent's failure must not erase the
+// fallback_failed its child recorded). already reports whether the stored extra
+// carried marker before, so each undeliverable message is counted once however many
+// failure reports or redeliveries arrive.
+func (e *NotificationStatusSave) mergeStatusExtra(ctx context.Context, id, marker string,
+	updates data.JSONMap) (already bool, err error) {
+	stored, err := e.notificationStatusRepo.GetByID(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("load status %s: %w", id, err)
+	}
+	extra := data.JSONMap{}
+	for k, v := range stored.Extra {
+		extra[k] = v
+	}
+	already = marker != "" && extra.GetString(marker) != ""
+	for k, v := range updates {
+		extra[k] = v
+	}
+	// Not version-checked: a redelivered status payload carries version 0.
+	if _, err = e.notificationStatusRepo.SetExtra(ctx, id, extra); err != nil {
+		return already, err
+	}
+	return already, nil
 }
