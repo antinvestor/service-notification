@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"buf.build/gen/go/antinvestor/profile/connectrpc/go/v2/profile/v1/profilev1connect"
@@ -22,19 +23,39 @@ type ProfileStub struct {
 	profilev1connect.UnimplementedProfileServiceHandler
 }
 
-func profileFor(profileID, contactID string) *profilev1.ProfileObject {
-	contactType := profilev1.ContactType_MSISDN
-	detail := "+254700000000"
+// stubEmails maps a phone contact id to the id of an email contact on the same
+// profile; see GiveStubContactEmail.
+var stubEmails sync.Map
+
+// GiveStubContactEmail adds an email contact to the profile the stub returns for the
+// phone contactID and returns its id. The email contact resolves back to the same
+// profile.
+func GiveStubContactEmail(t *testing.T, contactID string) string {
+	t.Helper()
+	emailID := "email-of-" + contactID
+	stubEmails.Store(contactID, emailID)
+	stubEmails.Store(emailID, contactID)
+	t.Cleanup(func() { stubEmails.Delete(contactID); stubEmails.Delete(emailID) })
+	return emailID
+}
+
+func stubContact(contactID string) *profilev1.ContactObject {
 	if strings.Contains(contactID, "@") || strings.Contains(contactID, "email") {
-		contactType = profilev1.ContactType_EMAIL
-		detail = contactID + "@example.com"
+		return &profilev1.ContactObject{Id: contactID, Type: profilev1.ContactType_EMAIL,
+			Detail: contactID + "@example.com", Verified: true}
+	}
+	return &profilev1.ContactObject{Id: contactID, Type: profilev1.ContactType_MSISDN, Detail: "+254700000000", Verified: true}
+}
+
+func profileFor(profileID, contactID string) *profilev1.ProfileObject {
+	contacts := []*profilev1.ContactObject{stubContact(contactID)}
+	if other, ok := stubEmails.Load(contactID); ok {
+		contacts = append(contacts, stubContact(other.(string)))
 	}
 	return &profilev1.ProfileObject{
-		Id:   profileID,
-		Type: profilev1.ProfileType_PERSON,
-		Contacts: []*profilev1.ContactObject{{
-			Id: contactID, Type: contactType, Detail: detail, Verified: true,
-		}},
+		Id:       profileID,
+		Type:     profilev1.ProfileType_PERSON,
+		Contacts: contacts,
 	}
 }
 

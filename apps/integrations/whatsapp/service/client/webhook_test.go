@@ -62,6 +62,9 @@ func TestStatusFallback(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, FallbackChannel, StatusFallback(131026))
 	require.Equal(t, FallbackChannel, StatusFallback(131047))
+	require.Equal(t, FallbackChannel, StatusFallback(132001), "a template Meta does not have falls back")
+	require.Equal(t, FallbackChannel, StatusFallback(132015), "a paused template falls back")
+	require.Equal(t, "", StatusFallback(131050), "a marketing opt-out never falls back")
 	require.Equal(t, "", StatusFallback(131000))
 	require.Equal(t, "", StatusFallback(0))
 }

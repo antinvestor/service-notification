@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
+	"buf.build/gen/go/antinvestor/profile/connectrpc/go/v2/profile/v1/profilev1connect"
+	profilev1 "buf.build/gen/go/antinvestor/profile/protocolbuffers/go/profile/v1"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
+	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/events"
 	"github.com/pitabwire/util"
@@ -27,6 +32,10 @@ type NotificationStatusSave struct {
 	// codes are routed (as in NotificationOutRoute).
 	routeRepo         repository.RouteRepository
 	priorityPartition string
+	// profileCli and optOutRepo, when set, let a failed WhatsApp send fall back to the
+	// recipient's email address before the channel the integration nominated.
+	profileCli profilev1connect.ProfileServiceClient
+	optOutRepo repository.OptOutRepository
 }
 
 // StatusExtraDeliveryError is the status extra naming, in a word a caller can act on,
@@ -44,6 +53,20 @@ func (e *NotificationStatusSave) WithFallbackRoutes(routeRepo repository.RouteRe
 	e.routeRepo, e.priorityPartition = routeRepo, priorityPartition
 	return e
 }
+
+// WithFallbackContacts makes a WhatsApp send that cannot be delivered fall back to the
+// recipient's email address when their profile has one (and it did not opt out of
+// email), and only otherwise to the channel the integration nominated (SMS). Sign-in
+// codes keep the nominated channel: the person asked for the code on their phone.
+func (e *NotificationStatusSave) WithFallbackContacts(profileCli profilev1connect.ProfileServiceClient,
+	optOutRepo repository.OptOutRepository) *NotificationStatusSave {
+	e.profileCli, e.optOutRepo = profileCli, optOutRepo
+	return e
+}
+
+// StatusExtraFallbackFailed is set on a parent's status when its fallback was sent and
+// failed too: every channel failed and the message did not reach the recipient.
+const StatusExtraFallbackFailed = "fallback_failed"
 
 // fallbackRouteExists reports whether a send route of channel could carry n's fallback:
 // in n's partition or, for a sign-in code, the priority partition.
@@ -136,7 +159,7 @@ func (e *NotificationStatusSave) Execute(ctx context.Context, payload any) error
 		logger.Debug("event handler completed successfully")
 		return nil
 	}
-	if err = e.scheduleFallback(ctx, logger, n, nStatus); err != nil {
+	if err = e.scheduleFallback(ctx, logger, n, nStatus, !isDuplicate); err != nil {
 		return err
 	}
 
@@ -232,51 +255,169 @@ func (e *NotificationStatusSave) currentStatus(ctx context.Context, n *models.No
 	return current, nil
 }
 
-// scheduleFallback retries a failed outbound notification once on the channel the
-// integration nominated in the status extra (for example WhatsApp -> SMS when the
-// recipient has no WhatsApp account). Children never fall back again.
-func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *util.LogEntry, n *models.Notification, nStatus *models.NotificationStatus) error {
-	if commonv1.STATUS(nStatus.Status) != commonv1.STATUS_FAILED || !n.OutBound || n.ParentID != "" {
+// fallbackTarget is one channel a failed send can be retried on, and the contact to
+// address on it (empty: the parent's contact).
+type fallbackTarget struct {
+	channel   string
+	contactID string
+}
+
+// fallbackTargets lists, in order of preference, the channels n's failure may be retried
+// on: for a WhatsApp send that is not a sign-in code, the recipient's email address
+// first, then the channel the integration nominated.
+func (e *NotificationStatusSave) fallbackTargets(ctx context.Context, logger *util.LogEntry,
+	n *models.Notification, nominated string) ([]fallbackTarget, error) {
+	var targets []fallbackTarget
+	if n.NotificationType == models.RouteTypeWhatsAppForm && !n.OptOutExempt && e.profileCli != nil {
+		contactID, err := e.emailContact(ctx, logger, n)
+		if err != nil {
+			return nil, err
+		}
+		if contactID != "" {
+			targets = append(targets, fallbackTarget{channel: models.RouteTypeEmailForm, contactID: contactID})
+		}
+	}
+	if nominated != "" && nominated != n.NotificationType &&
+		!slices.ContainsFunc(targets, func(t fallbackTarget) bool { return t.channel == nominated }) {
+		targets = append(targets, fallbackTarget{channel: nominated})
+	}
+	return targets, nil
+}
+
+// emailContact returns the id of the recipient's first reachable email contact that did
+// not opt out of email, or empty when the recipient has none (or no profile).
+func (e *NotificationStatusSave) emailContact(ctx context.Context, logger *util.LogEntry, n *models.Notification) (string, error) {
+	var profile *profilev1.ProfileObject
+	if n.RecipientProfileID != "" {
+		resp, err := e.profileCli.GetById(ctx, &profilev1.GetByIdRequest{Id: n.RecipientProfileID})
+		switch {
+		case err == nil:
+			profile = resp.GetData()
+		case !frame.ErrorIsNotFound(err):
+			return "", fmt.Errorf("look up recipient profile for fallback: %w", err)
+		}
+	}
+	if profile == nil && n.RecipientContactID != "" {
+		resp, err := e.profileCli.GetByContact(ctx, &profilev1.GetByContactRequest{Contact: n.RecipientContactID})
+		switch {
+		case err == nil:
+			profile = resp.GetData()
+		case !frame.ErrorIsNotFound(err):
+			return "", fmt.Errorf("look up recipient contact for fallback: %w", err)
+		}
+	}
+	if profile == nil {
+		logger.Debug("no recipient profile found, no email fallback")
+		return "", nil
+	}
+
+	var emails []*profilev1.ContactObject
+	for _, c := range reachableContacts(profile) {
+		if c.GetType() == profilev1.ContactType_EMAIL {
+			emails = append(emails, c)
+		}
+	}
+	if len(emails) == 0 {
+		return "", nil
+	}
+
+	optOuts := repository.OptOuts{}
+	if e.optOutRepo != nil {
+		ids := make([]string, 0, len(emails))
+		for _, c := range emails {
+			ids = append(ids, c.GetId())
+		}
+		var err error
+		if optOuts, err = e.optOutRepo.OptedOut(ctx, ids...); err != nil {
+			return "", fmt.Errorf("read email opt-outs for fallback: %w", err)
+		}
+	}
+	if c := contactForChannelAllowed(emails, models.RouteTypeEmailForm, optOuts); c != nil {
+		return c.GetId(), nil
+	}
+	return "", nil
+}
+
+// scheduleFallback retries a failed outbound notification once on another channel: for
+// a WhatsApp send, the recipient's email address when they have one, otherwise the
+// channel the integration nominated in the status extra (for example SMS when the
+// recipient has no WhatsApp account). Children never fall back again; a child that
+// fails marks its parent undeliverable. newStatus is false on a redelivered status, so
+// it is counted once.
+func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *util.LogEntry,
+	n *models.Notification, nStatus *models.NotificationStatus, newStatus bool) error {
+	if commonv1.STATUS(nStatus.Status) != commonv1.STATUS_FAILED || !n.OutBound {
+		return nil
+	}
+	if n.IsFallback() {
+		return e.markParentUndeliverable(ctx, logger, n, newStatus)
+	}
+	if n.ParentID != "" {
+		return nil // a reply to an inbound message does not fall back
+	}
+
+	nominated := nStatus.Extra.GetString(models.StatusExtraFallbackChannel)
+	if nominated == "" || nominated == n.NotificationType {
 		return nil
 	}
 
-	channel := nStatus.Extra.GetString(models.StatusExtraFallbackChannel)
-	if channel == "" || channel == n.NotificationType {
-		return nil
-	}
-
-	if exists, err := e.fallbackRouteExists(ctx, n, channel); err != nil {
-		logger.WithError(err).Error("could not look up fallback routes")
+	targets, err := e.fallbackTargets(ctx, logger, n, nominated)
+	if err != nil {
+		logger.WithError(err).Error("could not resolve fallback contacts")
 		return err
-	} else if !exists {
-		// Nothing else can carry it (no SMS provider): the failure is final and names why,
-		// so the sender (e.g. the sign-in flow) can ask for another contact instead of
-		// waiting for a retry that will never come.
+	}
+
+	var target *fallbackTarget
+	var unavailable []string
+	for i := range targets {
+		exists, routeErr := e.fallbackRouteExists(ctx, n, targets[i].channel)
+		if routeErr != nil {
+			logger.WithError(routeErr).Error("could not look up fallback routes")
+			return routeErr
+		}
+		if exists {
+			target = &targets[i]
+			break
+		}
+		unavailable = append(unavailable, targets[i].channel)
+	}
+
+	if target == nil {
+		// Nothing else can carry it (no email address and no SMS provider): the failure
+		// is final and names why, so the sender (e.g. the sign-in flow) can ask for
+		// another contact instead of waiting for a retry that will never come.
 		nStatus.Extra[StatusExtraDeliveryError] = DeliveryErrorUnreachable
-		nStatus.Extra["fallback_unavailable"] = channel
-		if _, err := e.notificationStatusRepo.SetExtra(ctx, nStatus.GetID(), nStatus.Extra); err != nil {
+		nStatus.Extra["fallback_unavailable"] = strings.Join(unavailable, ",")
+		if _, err = e.notificationStatusRepo.SetExtra(ctx, nStatus.GetID(), nStatus.Extra); err != nil {
 			logger.WithError(err).Warn("could not record the final delivery error on the status")
 		}
-		logger.WithFields(map[string]any{"channel": n.NotificationType, "fallback_channel": channel,
+		if newStatus {
+			recordUndeliverable(ctx, n, undeliverableNoFallbackRoute)
+		}
+		logger.WithFields(map[string]any{"channel": n.NotificationType, "fallback_unavailable": unavailable,
 			"contact_id": n.RecipientContactID}).
-			Warn("recipient unreachable: the provider cannot deliver on this channel and no route of the fallback channel exists")
+			Warn("recipient unreachable: the provider cannot deliver on this channel and no other channel can carry it")
 		return nil
 	}
 
-	child := models.NewFallbackNotification(ctx, n, channel)
+	child := models.NewFallbackNotification(ctx, n, target.channel)
+	if target.contactID != "" {
+		child.RecipientContactID = target.contactID
+	}
 
 	logger = logger.WithFields(map[string]any{
-		"fallback_channel":         channel,
+		"fallback_channel":         target.channel,
 		"fallback_notification_id": child.GetID(),
 	})
 
-	err := e.eventMan.Emit(ctx, NotificationSaveEvent, child)
+	err = e.eventMan.Emit(ctx, NotificationSaveEvent, child)
 	if err != nil {
 		logger.WithError(err).Error("could not emit fallback notification save")
 		return err
 	}
 
 	nStatus.Extra[models.StatusExtraFallbackNotificationID] = child.GetID()
+	nStatus.Extra["fallback_sent_on"] = target.channel
 	// Not version-checked: a redelivered status payload carries version 0.
 	recorded, err := e.notificationStatusRepo.SetExtra(ctx, nStatus.GetID(), nStatus.Extra)
 	switch {
@@ -287,5 +428,42 @@ func (e *NotificationStatusSave) scheduleFallback(ctx context.Context, logger *u
 	}
 
 	logger.Info("scheduled delivery retry on fallback channel")
+	return nil
+}
+
+// markParentUndeliverable records on the parent's status that its fallback failed too,
+// so a caller reading the parent sees that no channel delivered the message.
+func (e *NotificationStatusSave) markParentUndeliverable(ctx context.Context, logger *util.LogEntry,
+	child *models.Notification, newStatus bool) error {
+	if newStatus {
+		recordUndeliverable(ctx, child, undeliverableFallbackFailed)
+	}
+	logger = logger.WithFields(map[string]any{"parent_id": child.ParentID, "fallback_channel": child.NotificationType})
+	logger.Warn("fallback delivery failed: no channel delivered the message")
+
+	parent, err := e.NotificationRepo.GetByID(ctx, child.ParentID)
+	if err != nil {
+		if data.ErrorIsNoRows(err) {
+			return nil
+		}
+		logger.WithError(err).Error("could not load the parent of a failed fallback")
+		return err
+	}
+	parentStatus, err := e.currentStatus(ctx, parent)
+	if err != nil {
+		logger.WithError(err).Error("could not load the parent's status")
+		return err
+	}
+	if parentStatus == nil || commonv1.STATUS(parentStatus.Status) != commonv1.STATUS_FAILED {
+		return nil
+	}
+	if parentStatus.Extra == nil {
+		parentStatus.Extra = data.JSONMap{}
+	}
+	parentStatus.Extra[StatusExtraDeliveryError] = DeliveryErrorUnreachable
+	parentStatus.Extra[StatusExtraFallbackFailed] = child.NotificationType
+	if _, err = e.notificationStatusRepo.SetExtra(ctx, parentStatus.GetID(), parentStatus.Extra); err != nil {
+		logger.WithError(err).Warn("could not record the failed fallback on the parent's status")
+	}
 	return nil
 }

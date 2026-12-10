@@ -10,7 +10,7 @@ Send RPC ──► out.route (MSISDN → whatsapp, else sms) ──► out.queue
                                             this service (queue worker) ◄───┘
                                             POST /{phone_number_id}/messages ──► Meta
 Meta webhook ──► POST /receive/notification/{routeID}
-                   ├─ statuses → StatusUpdate (by external id; failed + 131026/131047 → SMS fallback)
+                   ├─ statuses → StatusUpdate (by external id; failed + 131026/131047/132xxx → fallback)
                    └─ messages → sender number → profile contact → Receive (type=whatsapp,
                                 route_id=routeID, source={contact_id, profile_id?}) → in.route → consumer queue
 ```
@@ -152,13 +152,27 @@ The core seeds this definition on `template.profilev1.contact.verification` (dat
 migration `20261203_whatsapp_login_code_template.sql`), and with
 `PRIORITY_ROUTE_PARTITION_ID` the codes leave from the platform partition's number.
 
-When WhatsApp cannot deliver (the number is not on WhatsApp, 131026, or no template
-outside the window, 131047) the integration asks for an SMS fallback. If the deployment has
-no SMS route for the notification (no SMS provider), the core does **not** create a
-fallback: the send's failed status gets `delivery_error=recipient_unreachable` and
-`fallback_unavailable=sms`, it is logged at warning level, and nothing is retried. A
-caller reading the status (`Status` RPC) can tell the person to use an email address or a
-number that is on WhatsApp.
+When WhatsApp cannot deliver (the number is not on WhatsApp, 131026; a free-form
+message outside the 24-hour window, 131047; or a template Meta does not have approved,
+is paused or disabled, or whose parameters do not match, 132000/132001/132005/132007/
+132012/132015/132016; or a template the worker could not build from the payload) the
+integration reports `FAILED` with `fallback_channel=sms`. The core then sends one child
+notification on the next channel that can reach the person:
+
+1. **email**, when the recipient's profile has a reachable email contact that did not opt
+   out of email and the partition has an email route (not for sign-in codes, which stay
+   on the phone);
+2. otherwise **SMS**, when the partition has an SMS route.
+
+The parent's failed status records `fallback_sent_on` and `fallback_notification_id`. If
+no channel can carry it, the core does **not** create a fallback: the failed status gets
+`delivery_error=recipient_unreachable` and `fallback_unavailable=<channels tried>`, it is
+logged at warning level, and nothing is retried. If the fallback child fails too, the
+parent's status gets `delivery_error=recipient_unreachable` and `fallback_failed=<channel>`.
+Both cases count in `notifications_undeliverable_total` (attributes `channel`, `reason` =
+`no_fallback_route` or `fallback_failed`), so monitoring can alert on messages that
+reached nobody. A caller reading the status (`Status` RPC) can tell the person to add an
+email address or a number that is on WhatsApp.
 
 ## Several numbers in one Meta app
 
@@ -212,8 +226,8 @@ otherwise it sends the rendered `whatsapp` (or `text`/`default`/`sms`) body as t
 | Situation | Result |
 |-----------|--------|
 | Rate limits, 5xx, transient errors | status `UNKNOWN`, message left on the queue for redelivery |
-| Recipient not on WhatsApp (131026) or re-engagement required (131047) | `FAILED` with `fallback_channel=sms`; the notification service sends a child notification over SMS |
-| Bad parameters, unknown template, auth errors | `FAILED`, no fallback; auth errors drop cached credentials and log at error level |
+| Recipient not on WhatsApp (131026), re-engagement required (131047), template missing, not approved, paused, disabled or mismatched (132xxx), template not buildable from the payload | `FAILED` with `fallback_channel=sms`; the notification service sends a child notification by email when the profile has one, otherwise over SMS |
+| Bad parameters, auth errors | `FAILED`, no fallback; auth errors drop cached credentials and log at error level |
 | User stopped marketing messages (131050) | `FAILED` with `marketing_opt_out=true`, never retried, no fallback |
 | Recipient opted out on the platform (STOP) | the notification service fails it with `step=opt_out` before it reaches this worker |
 

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 )
@@ -25,7 +26,11 @@ const (
 	codePairRateLimit          = 131056
 	codeTemplateParamMissing   = 132000
 	codeTemplateNotFound       = 132001
+	codeTemplateTextTooLong    = 132005
+	codeTemplatePolicy         = 132007
 	codeTemplateParamsInvalid  = 132012
+	codeTemplatePaused         = 132015
+	codeTemplateDisabled       = 132016
 	codeReEngagementRequired   = 131047
 	codeBusinessRateLimit      = 80007
 	codeExperimentalRestricted = 131030
@@ -34,8 +39,14 @@ const (
 	codeMarketingOptOut = 131050
 )
 
-// FallbackChannel is the channel a WhatsApp delivery failure can be retried on.
+// FallbackChannel is the channel a WhatsApp delivery failure can be retried on. The
+// core prefers the recipient's email address over it when the profile has one.
 const FallbackChannel = "sms"
+
+// ErrTemplateUnusable marks a notification whose WhatsApp template could not be built
+// (an invalid definition, or a parameter missing from the payload). Meta would reject
+// it, so the message is handed to the fallback channel instead of being dropped.
+var ErrTemplateUnusable = errors.New("whatsapp template unusable")
 
 // SendError is a failed Cloud API request classified for the queue worker.
 type SendError struct {
@@ -71,12 +82,15 @@ func (e *SendError) Retriable() bool {
 	return e.HTTPStatus == http.StatusTooManyRequests
 }
 
-// Fallback returns the channel to retry on when the recipient cannot be reached over
-// WhatsApp at all (no WhatsApp account, or a free-form message outside the customer
-// service window), or empty when falling back would not help.
+// Fallback returns the channel to retry on when WhatsApp cannot carry the message: the
+// recipient has no WhatsApp account, a free-form message fell outside the customer
+// service window (131047), or the template is missing, not approved, paused, disabled
+// or does not match what Meta approved (132xxx). Empty when falling back would not help.
 func (e *SendError) Fallback() string {
 	switch e.Code {
-	case codeRecipientIncapable, codeMessageUndeliverable:
+	case codeRecipientIncapable, codeMessageUndeliverable,
+		codeTemplateParamMissing, codeTemplateNotFound, codeTemplateTextTooLong, codeTemplatePolicy,
+		codeTemplateParamsInvalid, codeTemplatePaused, codeTemplateDisabled:
 		return FallbackChannel
 	}
 	return ""
