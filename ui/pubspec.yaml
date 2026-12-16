@@ -19,7 +19,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  antinvestor_ui_core: ^0.6.0
+  antinvestor_ui_core: ^0.8.0
   antinvestor_api_notification: ^2.0.0
   antinvestor_api_common: ^2.0.0
   connectrpc: ^2.0.0
