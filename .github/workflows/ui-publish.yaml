@@ -1,0 +1,18 @@
+name: Publish Flutter UI to pub.dev
+# Tag ui/<name>/v<version> publishes a Flutter UI package. The reusable
+# workflow runs at the tagged commit and refuses refs that are not a
+# ui/*/v* tag on main.
+on:
+  push:
+    tags:
+      - 'ui/*/v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    permissions:
+      contents: read
+      id-token: write
+    uses: antinvestor/common/.github/workflows/flutter-publish.yml@d868cff5e69f21f4eeae1edd323686cc0ee7a03b

@@ -1,3 +1,7 @@
+## 0.5.0
+
+- Move to `antinvestor_ui_core` 0.8.0.
+
 ## 0.4.0
 
 - Breaking: on connect-dart 2 and protobuf 6. Depends on
