@@ -1,3 +1,7 @@
+## 0.6.0
+
+- Add the notification channel partition configuration pack (`NotificationChannelStep`) on `antinvestor_ui_core` 0.9.0.
+
 ## 0.5.0
 
 - Move to `antinvestor_ui_core` 0.8.0.
