@@ -6,10 +6,18 @@ import 'package:antinvestor_ui_core/antinvestor_ui_core.dart';
 import 'package:antinvestor_ui_notification/antinvestor_ui_notification.dart';
 
 import 'notification_channel_step_test.dart'
-    show FakeProbe, FakeSettings, FakeTemplates, ctx, emailSecretKeys, fillEmail;
+    show
+        FakeProbe,
+        FakeSettings,
+        FakeTemplates,
+        ctx,
+        emailSecretKeys,
+        fillEmail;
 
 void main() {
-  testWidgets('the wizard shows the notification pack and applies it', (tester) async {
+  testWidgets('the wizard shows the notification pack and applies it', (
+    tester,
+  ) async {
     final settings = FakeSettings(emailSecretKeys);
     fillEmail(settings);
     final templates = FakeTemplates();
@@ -27,10 +35,14 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          userPermissionsProvider.overrideWith((ref) async => {'setting_manage'}),
+          userPermissionsProvider.overrideWith(
+            (ref) async => {'setting_manage'},
+          ),
         ],
         child: MaterialApp(
-          home: Scaffold(body: PartitionConfigWizard(context: ctx, steps: [step])),
+          home: Scaffold(
+            body: PartitionConfigWizard(context: ctx, steps: [step]),
+          ),
         ),
       ),
     );
@@ -38,7 +50,9 @@ void main() {
 
     expect(find.text('Email (SMTP) notifications'), findsOneWidget);
 
-    final apply = find.byKey(const ValueKey('admin-action-notifications.email_apply'));
+    final apply = find.byKey(
+      const ValueKey('admin-action-notifications.email_apply'),
+    );
     await tester.ensureVisible(apply);
     await tester.tap(apply);
     await tester.pumpAndSettle();

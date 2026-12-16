@@ -59,10 +59,17 @@ const emailChannel = NotificationChannel(
     ChannelSettingRequirement(key: 'smtp_host', label: 'SMTP host'),
     ChannelSettingRequirement(key: 'smtp_port', label: 'SMTP port'),
     ChannelSettingRequirement(key: 'smtp_tls_mode', label: 'TLS mode'),
-    ChannelSettingRequirement(key: 'smtp_from_address', label: 'Sender address'),
+    ChannelSettingRequirement(
+      key: 'smtp_from_address',
+      label: 'Sender address',
+    ),
     ChannelSettingRequirement(key: 'smtp_from_name', label: 'Sender name'),
     ChannelSettingRequirement(key: 'smtp_username', label: 'Username'),
-    ChannelSettingRequirement(key: 'smtp_password', label: 'Password', secret: true),
+    ChannelSettingRequirement(
+      key: 'smtp_password',
+      label: 'Password',
+      secret: true,
+    ),
   ],
 );
 
@@ -73,12 +80,30 @@ const whatsappChannel = NotificationChannel(
   inbound: true,
   templateKeys: emailTemplateKeys,
   settings: [
-    ChannelSettingRequirement(key: 'whatsapp_app_secret', label: 'App secret', secret: true),
-    ChannelSettingRequirement(key: 'whatsapp_verify_token', label: 'Verify token', secret: true),
-    ChannelSettingRequirement(key: 'whatsapp_access_token', label: 'Access token', secret: true),
-    ChannelSettingRequirement(key: 'whatsapp_phone_number_id', label: 'Phone number id'),
+    ChannelSettingRequirement(
+      key: 'whatsapp_app_secret',
+      label: 'App secret',
+      secret: true,
+    ),
+    ChannelSettingRequirement(
+      key: 'whatsapp_verify_token',
+      label: 'Verify token',
+      secret: true,
+    ),
+    ChannelSettingRequirement(
+      key: 'whatsapp_access_token',
+      label: 'Access token',
+      secret: true,
+    ),
+    ChannelSettingRequirement(
+      key: 'whatsapp_phone_number_id',
+      label: 'Phone number id',
+    ),
     ChannelSettingRequirement(key: 'whatsapp_waba_id', label: 'WABA id'),
-    ChannelSettingRequirement(key: 'whatsapp_business_id', label: 'Business id'),
+    ChannelSettingRequirement(
+      key: 'whatsapp_business_id',
+      label: 'Business id',
+    ),
   ],
 );
 
@@ -90,7 +115,8 @@ class SettingValue {
   final String? value;
   final String? fingerprint;
 
-  bool get present => (value?.trim().isNotEmpty ?? false) || (fingerprint?.isNotEmpty ?? false);
+  bool get present =>
+      (value?.trim().isNotEmpty ?? false) || (fingerprint?.isNotEmpty ?? false);
 
   String get display {
     if (value?.trim().isNotEmpty ?? false) return value!;
@@ -101,32 +127,56 @@ class SettingValue {
 
 /// Reads and writes the channel's settings in service-settings.
 abstract class NotificationSettingsStore {
-  Future<Map<String, SettingValue>> read(PartitionConfigContext context, List<String> keys);
+  Future<Map<String, SettingValue>> read(
+    PartitionConfigContext context,
+    List<String> keys,
+  );
 
   /// Writes only the values given; a secret is never cleared by omission.
-  Future<void> write(PartitionConfigContext context, Map<String, String> values);
+  Future<void> write(
+    PartitionConfigContext context,
+    Map<String, String> values,
+  );
 }
 
 /// The partition's notification templates.
 abstract class NotificationTemplateStore {
   /// Existing entries as `key:language`.
-  Future<Set<String>> present(PartitionConfigContext context, List<String> languages);
+  Future<Set<String>> present(
+    PartitionConfigContext context,
+    List<String> languages,
+  );
 
   /// Copies the platform base template into this partition.
-  Future<void> clone(PartitionConfigContext context, String key, String language);
+  Future<void> clone(
+    PartitionConfigContext context,
+    String key,
+    String language,
+  );
 
   /// Renders the partition's template with sample variables.
-  Future<String> render(PartitionConfigContext context, String key, String language);
+  Future<String> render(
+    PartitionConfigContext context,
+    String key,
+    String language,
+  );
 }
 
 /// Proves the channel works.
 abstract class NotificationChannelProbe {
   Future<bool> testConnection(PartitionConfigContext context, String channelId);
 
-  Future<bool> sendTest(PartitionConfigContext context, String channelId, String destination);
+  Future<bool> sendTest(
+    PartitionConfigContext context,
+    String channelId,
+    String destination,
+  );
 
   /// Whether the inbound webhook route is registered.
-  Future<bool> inboundRegistered(PartitionConfigContext context, String channelId);
+  Future<bool> inboundRegistered(
+    PartitionConfigContext context,
+    String channelId,
+  );
 
   /// Posts a signed sample inbound message.
   Future<bool> postInbound(PartitionConfigContext context, String channelId);
@@ -172,24 +222,36 @@ class NotificationChannelStep extends PartitionConfigStep {
   Set<String> get permissions => const {'setting_manage'};
 
   @override
-  List<String> get auditEvents =>
-      const ['notification.channel.changed', 'notification.template.saved'];
+  List<String> get auditEvents => const [
+    'notification.channel.changed',
+    'notification.template.saved',
+  ];
 
   Map<String, String> _provided(PartitionConfigInput input) {
     final raw = input.values['settings'];
     if (raw is! Map) return const {};
     return {
-      for (final entry in raw.entries) entry.key.toString(): entry.value.toString(),
+      for (final entry in raw.entries)
+        entry.key.toString(): entry.value.toString(),
     };
   }
 
-  Future<_Resolved> _resolve(PartitionConfigContext context, PartitionConfigInput input) async {
+  Future<_Resolved> _resolve(
+    PartitionConfigContext context,
+    PartitionConfigInput input,
+  ) async {
     final values = await settings.read(context, [
       for (final r in channel.settings) r.key,
     ]);
     final present = await templates.present(context, languages);
-    final inbound = channel.inbound && await probe.inboundRegistered(context, channel.id);
-    return _Resolved(values: values, templates: present, inbound: inbound, provided: _provided(input));
+    final inbound =
+        channel.inbound && await probe.inboundRegistered(context, channel.id);
+    return _Resolved(
+      values: values,
+      templates: present,
+      inbound: inbound,
+      provided: _provided(input),
+    );
   }
 
   @override
@@ -202,27 +264,39 @@ class NotificationChannelStep extends PartitionConfigStep {
     final findings = <PartitionConfigFinding>[];
     for (final req in channel.settings) {
       final value = res.values[req.key] ?? const SettingValue();
-      findings.add(PartitionConfigFinding(
-        resource: 'setting:${req.key}',
-        status: value.present ? PartitionConfigStatus.ok : PartitionConfigStatus.missing,
-        detail: value.present ? '' : req.label,
-      ));
+      findings.add(
+        PartitionConfigFinding(
+          resource: 'setting:${req.key}',
+          status: value.present
+              ? PartitionConfigStatus.ok
+              : PartitionConfigStatus.missing,
+          detail: value.present ? '' : req.label,
+        ),
+      );
     }
     for (final language in languages) {
       for (final key in channel.templateKeys) {
         final id = '$key:$language';
-        findings.add(PartitionConfigFinding(
-          resource: 'template:$id',
-          status: res.templates.contains(id) ? PartitionConfigStatus.ok : PartitionConfigStatus.missing,
-        ));
+        findings.add(
+          PartitionConfigFinding(
+            resource: 'template:$id',
+            status: res.templates.contains(id)
+                ? PartitionConfigStatus.ok
+                : PartitionConfigStatus.missing,
+          ),
+        );
       }
     }
     if (channel.inbound) {
-      findings.add(PartitionConfigFinding(
-        resource: 'inbound:${channel.id}',
-        status: res.inbound ? PartitionConfigStatus.ok : PartitionConfigStatus.missing,
-        detail: 'webhook route',
-      ));
+      findings.add(
+        PartitionConfigFinding(
+          resource: 'inbound:${channel.id}',
+          status: res.inbound
+              ? PartitionConfigStatus.ok
+              : PartitionConfigStatus.missing,
+          detail: 'webhook route',
+        ),
+      );
     }
     final missingSecret = channel.settings.any(
       (r) =>
@@ -231,11 +305,13 @@ class NotificationChannelStep extends PartitionConfigStep {
           !res.provided.containsKey(r.key),
     );
     if (missingSecret) {
-      findings.add(const PartitionConfigFinding(
-        resource: 'credentials',
-        status: PartitionConfigStatus.needsAttention,
-        detail: 'a secret must be entered',
-      ));
+      findings.add(
+        const PartitionConfigFinding(
+          resource: 'credentials',
+          status: PartitionConfigStatus.needsAttention,
+          detail: 'a secret must be entered',
+        ),
+      );
     }
     return findings;
   }
@@ -251,19 +327,23 @@ class NotificationChannelStep extends PartitionConfigStep {
     for (final req in channel.settings) {
       if (res.values[req.key]?.present ?? false) continue;
       final provided = res.provided.containsKey(req.key);
-      items.add(PartitionConfigPlanItem(
-        action: provided ? 'update' : 'needs-input',
-        resource: 'setting:${req.key}',
-        detail: provided ? '' : req.label,
-      ));
+      items.add(
+        PartitionConfigPlanItem(
+          action: provided ? 'update' : 'needs-input',
+          resource: 'setting:${req.key}',
+          detail: provided ? '' : req.label,
+        ),
+      );
     }
     for (final language in languages) {
       for (final key in channel.templateKeys) {
         if (!res.templates.contains('$key:$language')) {
-          items.add(PartitionConfigPlanItem(
-            action: 'create',
-            resource: 'template:$key:$language',
-          ));
+          items.add(
+            PartitionConfigPlanItem(
+              action: 'create',
+              resource: 'template:$key:$language',
+            ),
+          );
         }
       }
     }
@@ -292,7 +372,9 @@ class NotificationChannelStep extends PartitionConfigStep {
         await settings.write(context, toWrite);
         applied.addAll(toWrite.keys.map((k) => 'setting:$k'));
       } catch (e) {
-        failed.add(PartitionConfigFailure(resource: 'settings', message: e.toString()));
+        failed.add(
+          PartitionConfigFailure(resource: 'settings', message: e.toString()),
+        );
       }
     }
     if (failed.isEmpty) {
@@ -303,7 +385,12 @@ class NotificationChannelStep extends PartitionConfigStep {
             await templates.clone(context, key, language);
             applied.add('template:$key:$language');
           } catch (e) {
-            failed.add(PartitionConfigFailure(resource: 'template:$key:$language', message: e.toString()));
+            failed.add(
+              PartitionConfigFailure(
+                resource: 'template:$key:$language',
+                message: e.toString(),
+              ),
+            );
           }
         }
       }
@@ -312,24 +399,37 @@ class NotificationChannelStep extends PartitionConfigStep {
   }
 
   @override
-  Future<PartitionConfigVerification> verify(PartitionConfigContext context) async {
+  Future<PartitionConfigVerification> verify(
+    PartitionConfigContext context,
+  ) async {
     final res = await _resolve(context, const PartitionConfigInput());
     final checks = <PartitionConfigFinding>[
-      ..._findings(res).where((f) => f.status != PartitionConfigStatus.needsAttention),
+      ..._findings(
+        res,
+      ).where((f) => f.status != PartitionConfigStatus.needsAttention),
     ];
-    Future<void> probeCheck(String resource, Future<bool> Function() run) async {
+    Future<void> probeCheck(
+      String resource,
+      Future<bool> Function() run,
+    ) async {
       try {
         final ok = await run();
-        checks.add(PartitionConfigFinding(
-          resource: resource,
-          status: ok ? PartitionConfigStatus.ok : PartitionConfigStatus.needsAttention,
-        ));
+        checks.add(
+          PartitionConfigFinding(
+            resource: resource,
+            status: ok
+                ? PartitionConfigStatus.ok
+                : PartitionConfigStatus.needsAttention,
+          ),
+        );
       } catch (e) {
-        checks.add(PartitionConfigFinding(
-          resource: resource,
-          status: PartitionConfigStatus.needsAttention,
-          detail: e.toString(),
-        ));
+        checks.add(
+          PartitionConfigFinding(
+            resource: resource,
+            status: PartitionConfigStatus.needsAttention,
+            detail: e.toString(),
+          ),
+        );
       }
     }
 
@@ -341,18 +441,29 @@ class NotificationChannelStep extends PartitionConfigStep {
         });
       }
     }
-    await probeCheck('connection:${channel.id}', () => probe.testConnection(context, channel.id));
+    await probeCheck(
+      'connection:${channel.id}',
+      () => probe.testConnection(context, channel.id),
+    );
     if (testDestination.isNotEmpty) {
-      await probeCheck('test-send:${channel.id}', () => probe.sendTest(context, channel.id, testDestination));
+      await probeCheck(
+        'test-send:${channel.id}',
+        () => probe.sendTest(context, channel.id, testDestination),
+      );
     } else {
-      checks.add(const PartitionConfigFinding(
-        resource: 'test-send',
-        status: PartitionConfigStatus.needsAttention,
-        detail: 'no test destination is configured',
-      ));
+      checks.add(
+        const PartitionConfigFinding(
+          resource: 'test-send',
+          status: PartitionConfigStatus.needsAttention,
+          detail: 'no test destination is configured',
+        ),
+      );
     }
     if (channel.inbound) {
-      await probeCheck('inbound:${channel.id}', () => probe.postInbound(context, channel.id));
+      await probeCheck(
+        'inbound:${channel.id}',
+        () => probe.postInbound(context, channel.id),
+      );
     }
     return PartitionConfigVerification(
       passed: checks.every((c) => c.status == PartitionConfigStatus.ok),

@@ -11,12 +11,16 @@ class FakeSettings implements NotificationSettingsStore {
   final writes = <String, String>{};
 
   @override
-  Future<Map<String, SettingValue>> read(PartitionConfigContext context, List<String> keys) async => {
-    for (final key in keys) key: values[key] ?? const SettingValue(),
-  };
+  Future<Map<String, SettingValue>> read(
+    PartitionConfigContext context,
+    List<String> keys,
+  ) async => {for (final key in keys) key: values[key] ?? const SettingValue()};
 
   @override
-  Future<void> write(PartitionConfigContext context, Map<String, String> values) async {
+  Future<void> write(
+    PartitionConfigContext context,
+    Map<String, String> values,
+  ) async {
     writes.addAll(values);
     for (final entry in values.entries) {
       this.values[entry.key] = secretKeys.contains(entry.key)
@@ -32,17 +36,27 @@ class FakeTemplates implements NotificationTemplateStore {
   bool rendersEmpty = false;
 
   @override
-  Future<Set<String>> present(PartitionConfigContext context, List<String> languages) async => existing;
+  Future<Set<String>> present(
+    PartitionConfigContext context,
+    List<String> languages,
+  ) async => existing;
 
   @override
-  Future<void> clone(PartitionConfigContext context, String key, String language) async {
+  Future<void> clone(
+    PartitionConfigContext context,
+    String key,
+    String language,
+  ) async {
     cloned.add('$key:$language');
     existing.add('$key:$language');
   }
 
   @override
-  Future<String> render(PartitionConfigContext context, String key, String language) async =>
-      rendersEmpty ? '' : 'Hello';
+  Future<String> render(
+    PartitionConfigContext context,
+    String key,
+    String language,
+  ) async => rendersEmpty ? '' : 'Hello';
 }
 
 class FakeProbe implements NotificationChannelProbe {
@@ -54,19 +68,32 @@ class FakeProbe implements NotificationChannelProbe {
   int posts = 0;
 
   @override
-  Future<bool> testConnection(PartitionConfigContext context, String channelId) async => connection;
+  Future<bool> testConnection(
+    PartitionConfigContext context,
+    String channelId,
+  ) async => connection;
 
   @override
-  Future<bool> sendTest(PartitionConfigContext context, String channelId, String destination) async {
+  Future<bool> sendTest(
+    PartitionConfigContext context,
+    String channelId,
+    String destination,
+  ) async {
     sends++;
     return send;
   }
 
   @override
-  Future<bool> inboundRegistered(PartitionConfigContext context, String channelId) async => inbound;
+  Future<bool> inboundRegistered(
+    PartitionConfigContext context,
+    String channelId,
+  ) async => inbound;
 
   @override
-  Future<bool> postInbound(PartitionConfigContext context, String channelId) async {
+  Future<bool> postInbound(
+    PartitionConfigContext context,
+    String channelId,
+  ) async {
     posts++;
     return inboundOk;
   }
@@ -98,19 +125,28 @@ void main() {
     probe = FakeProbe();
   });
 
-  NotificationChannelStep step({String destination = 'ops@example.com'}) => NotificationChannelStep(
-    channel: emailChannel,
-    settings: settings,
-    templates: templates,
-    probe: probe,
-    testDestination: destination,
-  );
+  NotificationChannelStep step({String destination = 'ops@example.com'}) =>
+      NotificationChannelStep(
+        channel: emailChannel,
+        settings: settings,
+        templates: templates,
+        probe: probe,
+        testDestination: destination,
+      );
 
   test('check reports every missing setting and template', () async {
     final check = await step().check(ctx);
-    final missing = check.findings.where((f) => f.status == PartitionConfigStatus.missing).toList();
-    expect(missing.where((f) => f.resource.startsWith('setting:')), hasLength(emailChannel.settings.length));
-    expect(missing.where((f) => f.resource.startsWith('template:')), hasLength(emailTemplateKeys.length));
+    final missing = check.findings
+        .where((f) => f.status == PartitionConfigStatus.missing)
+        .toList();
+    expect(
+      missing.where((f) => f.resource.startsWith('setting:')),
+      hasLength(emailChannel.settings.length),
+    );
+    expect(
+      missing.where((f) => f.resource.startsWith('template:')),
+      hasLength(emailTemplateKeys.length),
+    );
     expect(check.ok, isFalse);
   });
 
@@ -120,7 +156,10 @@ void main() {
       templates.existing.add('$key:en');
     }
     final check = await step().check(ctx);
-    expect(check.findings.where((f) => f.status != PartitionConfigStatus.ok), isEmpty);
+    expect(
+      check.findings.where((f) => f.status != PartitionConfigStatus.ok),
+      isEmpty,
+    );
     expect(check.ok, isTrue);
   });
 
@@ -128,20 +167,34 @@ void main() {
     final plan = await step().plan(ctx, const PartitionConfigInput());
     expect(plan.items.where((i) => i.action == 'needs-input'), isNotEmpty);
     final check = await step().check(ctx);
-    expect(check.findings.where((f) => f.status == PartitionConfigStatus.needsAttention), isNotEmpty);
+    expect(
+      check.findings.where(
+        (f) => f.status == PartitionConfigStatus.needsAttention,
+      ),
+      isNotEmpty,
+    );
   });
 
   test('apply writes provided settings and clones templates', () async {
     final s = step();
-    final input = PartitionConfigInput(values: {
-      'settings': {'smtp_host': 'mail.example.com', 'smtp_password': 's3cret'},
-    });
+    final input = PartitionConfigInput(
+      values: {
+        'settings': {
+          'smtp_host': 'mail.example.com',
+          'smtp_password': 's3cret',
+        },
+      },
+    );
     final result = await s.apply(ctx, await s.plan(ctx, input));
 
     expect(result.failed, isEmpty);
     expect(settings.writes['smtp_host'], 'mail.example.com');
     expect(settings.writes['smtp_password'], 's3cret');
-    expect(settings.values['smtp_password']!.value, isNull, reason: 'stored as a secret');
+    expect(
+      settings.values['smtp_password']!.value,
+      isNull,
+      reason: 'stored as a secret',
+    );
     expect(templates.cloned, hasLength(emailTemplateKeys.length * 1));
     expect(result.applied, contains('template:otp:en'));
   });
@@ -152,7 +205,11 @@ void main() {
       templates.existing.add('$key:en');
     }
     final ok = await step().verify(ctx);
-    expect(ok.passed, isTrue, reason: ok.checks.map((c) => '${c.resource}:${c.status}').join(', '));
+    expect(
+      ok.passed,
+      isTrue,
+      reason: ok.checks.map((c) => '${c.resource}:${c.status}').join(', '),
+    );
     expect(probe.sends, 1);
 
     probe.send = false;
@@ -173,12 +230,17 @@ void main() {
       testDestination: '254700000000',
     );
     final check = await wa.check(ctx);
-    expect(check.findings.where((f) => f.resource == 'inbound:whatsapp'), isNotEmpty);
+    expect(
+      check.findings.where((f) => f.resource == 'inbound:whatsapp'),
+      isNotEmpty,
+    );
 
     probe.inbound = false;
     final noRoute = await wa.check(ctx);
     expect(
-      noRoute.findings.singleWhere((f) => f.resource == 'inbound:whatsapp').status,
+      noRoute.findings
+          .singleWhere((f) => f.resource == 'inbound:whatsapp')
+          .status,
       PartitionConfigStatus.missing,
     );
 
