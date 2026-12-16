@@ -38,3 +38,6 @@ export 'src/screens/language_edit_screen.dart';
 
 // Routing
 export 'src/routing/notification_route_module.dart';
+
+// Admin: partition notification channel configuration.
+export 'src/admin/notification_channel_step.dart';
