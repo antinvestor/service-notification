@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "name": "notification_retention",
-  "description": "Hourly: delete notifications (in batches of 5,000, within a time budget per run) and their statuses older than 30 days on routes marked ephemeral (chat conversation traffic). Notifications on other routes are never touched.",
+  "description": "Hourly: delete notifications (in batches of 5,000, within a time budget per run) and their statuses older than 30 days on routes marked ephemeral (chat conversation traffic). Notifications on other routes are never touched. There is no retry block (the platform ignores it): the next hourly run is the retry.",
   "schedules": [
     {
       "name": "notification_retention.hourly",
@@ -19,12 +19,6 @@
       "type": "call",
       "name": "Delete expired ephemeral-route notifications",
       "timeout": "5m",
-      "retry": {
-        "max_attempts": 3,
-        "initial_interval": "10s",
-        "backoff_coefficient": 2.0,
-        "max_interval": "2m"
-      },
       "call": {
         "action": "http.request",
         "input": {

@@ -85,11 +85,13 @@ func (r *retentionRepository) PurgeEphemeral(ctx context.Context, olderThan time
 
 	// Children before parents, in one transaction: a failure leaves both for the next run.
 	err := db.Transaction(func(tx *gorm.DB) error {
-		statuses := tx.Exec("DELETE FROM notification_statuses WHERE notification_id IN ?", ids)
+		// The route check is repeated here: a route unmarked since the selection keeps its rows.
+		statuses := tx.Exec(`DELETE FROM notification_statuses WHERE notification_id IN
+			(SELECT id FROM notifications WHERE id IN ? AND route_id IN ?)`, ids, routeIDs)
 		if statuses.Error != nil {
 			return fmt.Errorf("delete statuses: %w", statuses.Error)
 		}
-		notifications := tx.Exec("DELETE FROM notifications WHERE id IN ?", ids)
+		notifications := tx.Exec("DELETE FROM notifications WHERE id IN ? AND route_id IN ?", ids, routeIDs)
 		if notifications.Error != nil {
 			return fmt.Errorf("delete notifications: %w", notifications.Error)
 		}

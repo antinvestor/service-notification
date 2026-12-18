@@ -35,10 +35,13 @@ type retentionFixture struct {
 
 func (f *retentionFixture) route(name string, ephemeral bool) string {
 	f.t.Helper()
-	r := &models.Route{Name: name, Mode: models.RouteModeTransceive, RouteType: "chat", Uri: "mem://" + name, Ephemeral: ephemeral}
+	r := &models.Route{Name: name, Mode: models.RouteModeTransceive, RouteType: "chat", Uri: "mem://" + name}
 	r.GenID(f.ctx)
 	r.TenantID, r.PartitionID = retentionTenant, retentionPartition
 	require.NoError(f.t, f.db.DB(f.ctx, false).Create(r).Error)
+	if ephemeral { // the model cannot write the column (see models.Route.Ephemeral)
+		require.NoError(f.t, f.db.DB(f.ctx, false).Exec("UPDATE routes SET ephemeral = true WHERE id = ?", r.GetID()).Error)
+	}
 	return r.GetID()
 }
 
@@ -219,5 +222,26 @@ func (s *RetentionSuite) TestInvalidRetentionIndexIsRebuilt() {
 		valid, exists, err = indexState(db, retentionNotificationIndex)
 		require.NoError(t, err)
 		require.True(t, exists && valid)
+	})
+}
+
+// The model cannot read or write received_at and ephemeral (so an old schema keeps
+// working); the migration still gives them their NOT NULL and default.
+func (s *RetentionSuite) TestAddedColumnsKeepTheirDefaultsAndNotNull() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, dbPool := migratedPool(t, dep)
+		for _, c := range []struct{ table, column, defaultLike string }{
+			{"notifications", "received_at", "now()"},
+			{"routes", "ephemeral", "false"},
+		} {
+			var row struct {
+				IsNullable    string
+				ColumnDefault string
+			}
+			require.NoError(t, dbPool.DB(ctx, true).Raw(`SELECT is_nullable, column_default FROM information_schema.columns
+				WHERE table_name = ? AND column_name = ?`, c.table, c.column).Scan(&row).Error)
+			require.Equal(t, "NO", row.IsNullable, c.column)
+			require.Contains(t, row.ColumnDefault, c.defaultLike, c.column)
+		}
 	})
 }

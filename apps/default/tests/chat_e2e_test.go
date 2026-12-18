@@ -70,14 +70,18 @@ func (s *ChatE2ESuite) Test_ChatSendAndReceive() {
 		claims.Subject = "integration-chat"
 		ctx = claims.ClaimsToContext(ctx)
 
+		pool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 		qMan := svc.QueueManager()
 		suffix := util.RandomAlphaNumericString(8)
 		addRoute := func(name, mode string, ephemeral bool) (*models.Route, *routeSink) {
 			topic := "mem://chat-" + name + "-" + suffix
-			route := &models.Route{Name: name, Mode: mode, RouteType: "chat", Uri: topic, Ephemeral: ephemeral}
+			route := &models.Route{Name: name, Mode: mode, RouteType: "chat", Uri: topic}
 			route.GenID(ctx)
 			route.TenantID, route.PartitionID = e2eTenantID, e2ePartitionID
 			require.NoError(t, res.RouteRepo.Create(repository.SystemScope(ctx, "e2e routes"), route))
+			if ephemeral { // the model cannot write the column (see models.Route.Ephemeral)
+				require.NoError(t, pool.DB(ctx, false).Exec("UPDATE routes SET ephemeral = true WHERE id = ?", route.ID).Error)
+			}
 			sink := &routeSink{}
 			require.NoError(t, qMan.AddPublisher(ctx, "owner-"+route.ID, topic))
 			require.NoError(t, qMan.AddSubscriber(ctx, "sink-"+route.ID, topic, sink))
@@ -156,15 +160,46 @@ func (s *ChatE2ESuite) Test_ChatSendAndReceive() {
 			require.Equal(t, "done with the report", got.GetData())
 
 			// Retention goes by the time the database stored the row.
-			stored, err := res.NotificationRepo.GetByID(repository.SystemScope(ctx, "e2e"), got.GetId())
-			require.NoError(t, err)
-			require.WithinDuration(t, time.Now(), stored.ReceivedAt, time.Minute)
+			var received time.Time
+			require.NoError(t, pool.DB(ctx, true).Raw("SELECT received_at FROM notifications WHERE id = ?", got.GetId()).Scan(&received).Error)
+			require.WithinDuration(t, time.Now(), received, time.Minute)
 
-			pool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 			_, err = repository.NewRetentionRepository(pool).PurgeEphemeral(ctx, time.Now().Add(-30*24*time.Hour), 5000)
 			require.NoError(t, err)
 			_, err = res.NotificationRepo.GetByID(repository.SystemScope(ctx, "e2e"), got.GetId())
 			require.NoError(t, err, "a fresh message survives the purge")
 		})
+	})
+}
+
+// A new pod serves traffic before the migration job has run (they roll together): with
+// the columns this release adds absent, saving, sending and receiving a notification and
+// creating a route must still work.
+func (s *ChatE2ESuite) Test_OldSchemaStillSaves() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		svc, ctx, res := s.CreateService(t, dep)
+		pool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
+		db := pool.DB(ctx, false)
+		require.NoError(t, db.Exec("ALTER TABLE notifications DROP COLUMN received_at").Error)
+		require.NoError(t, db.Exec("ALTER TABLE routes DROP COLUMN ephemeral").Error)
+
+		route := &models.Route{Name: "old-schema", Mode: models.RouteModeTransmit, RouteType: "chat", Uri: "mem://old-schema"}
+		route.GenID(ctx)
+		route.TenantID, route.PartitionID = e2eTenantID, e2ePartitionID
+		require.NoError(t, res.RouteRepo.Create(repository.SystemScope(ctx, "old schema"), route))
+
+		out, err := res.NotificationBusiness.QueueOut(ctx, &notificationv1.Notification{
+			Id: xid.New().String(), Language: "en", Recipient: &commonv1.ContactLink{ContactId: "epochTesting"}, Data: "hello"})
+		require.NoError(t, err)
+		in, err := res.NotificationBusiness.QueueIn(ctx, &notificationv1.Notification{
+			Id: xid.New().String(), Language: "en", Recipient: &commonv1.ContactLink{ContactId: "epochTesting"}, Data: "hi"})
+		require.NoError(t, err)
+
+		for _, id := range []string{out.GetId(), in.GetId()} {
+			require.Eventually(t, func() bool {
+				n, getErr := res.NotificationRepo.GetByID(repository.SystemScope(ctx, "old schema"), id)
+				return getErr == nil && n != nil
+			}, 20*time.Second, 200*time.Millisecond, "saved and read back without the new columns")
+		}
 	})
 }

@@ -23,9 +23,9 @@ every reply, so a reply being redelivered at that moment can be posted twice.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `CHAT_SERVICE_URI` | `127.0.0.1:7005` | Stawi chat service |
+| `CHAT_SERVICE_URI` | required | Stawi chat service |
 | `CHAT_HTTP_TIMEOUT` | `10s` | Timeout of the chat client |
-| `NOTIFICATION_SERVICE_URI` | `127.0.0.1:7005` | Notification service (status updates, inbound) |
+| `NOTIFICATION_SERVICE_URI` | required | Notification service (status updates, inbound) |
 | `TX_ROUTE_ID` | required | Send route served, e.g. `overdo-chat` |
 | `TX_QUEUE_URI` | required | The route's queue |
 | `RX_ROUTE_ID` | required | Receive route for replies, e.g. `overdo-in` |
@@ -38,9 +38,37 @@ every reply, so a reply being redelivered at that moment can be posted twice.
 
 ## Permissions
 
-On chat the service account needs `room_create`, `room_view`, `stawi_room_resolve`,
+On chat the service account needs `room_create`, `stawi_room_resolve`,
 `event_send` and `stawi_card_post`. On the notification service it needs
 `notification_send` (inbound `Receive`) and `notification_status_update`
 (`StatusUpdate`). Inbound notification ids are valid xids derived from the chat event id,
 because the notification service deduplicates a repeated id only when it is a valid xid.
 Text over chat's 10,000 character limit is refused by chat and reported as failed.
+
+## Queues
+
+Both `TX_QUEUE_URI` and `INBOUND_QUEUE_URI` are NATS JetStream URLs and must be durable:
+a message is never lost because a pod restarted, and a failed delivery is retried until it
+succeeds. Copy the shape the core's integrations use (for example `emailsmtp` and
+`chat-drone` in the deployment manifests), per queue:
+
+```
+nats://<user>:<password>@nats.<env>-queue.svc:4222?jetstream=true
+  &subject=<the queue's subject>
+  &stream_name=<stream>&stream_subjects=<stream prefix>.%3E
+  &stream_retention=workqueue&stream_storage=file&stream_num_replicas=1
+  &consumer_durable_name=<unique durable name per queue>
+  &consumer_filter_subject=<the queue's subject>
+  &consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_replay_policy=instant
+  &consumer_ack_wait=30s&consumer_max_deliver=-1
+  &consumer_backoff=30s,2m,10m,30m
+```
+
+- Durable name: one per queue, stable across restarts (replicas share it and split the work).
+- Explicit ack: the worker acknowledges only by returning nil; an error means redelivery.
+- `consumer_max_deliver=-1`: never give up. A permanent refusal is acknowledged by the
+  worker (and the notification reported failed), so only real outages are retried.
+- `consumer_ack_wait=30s` must exceed the worker's slowest call (`CHAT_HTTP_TIMEOUT`).
+- `consumer_backoff` spaces the redeliveries of a failing message.
+- Stream limits: `workqueue` retention, `file` storage, and a replica count of 1 as the
+  core uses; the subject filter must be inside `stream_subjects`.

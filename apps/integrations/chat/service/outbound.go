@@ -20,10 +20,11 @@ import (
 
 // Outbound posts notifications on the chat route into the recipient's bot room.
 type Outbound struct {
-	rooms  *RoomResolver
-	chat   chatv1connect.ChatServiceClient
-	notify notificationv1connect.NotificationServiceClient
-	secret []byte // keys the chat event ids of replies
+	rooms   *RoomResolver
+	chat    chatv1connect.ChatServiceClient
+	notify  notificationv1connect.NotificationServiceClient
+	secret  []byte // keys the chat event ids of replies
+	txRoute string // the one route this worker serves
 }
 
 // NewOutbound returns the subscriber worker for the chat route's queue.
@@ -32,8 +33,9 @@ func NewOutbound(
 	chat chatv1connect.ChatServiceClient,
 	notify notificationv1connect.NotificationServiceClient,
 	eventIDSecret []byte,
+	txRouteID string,
 ) *Outbound {
-	return &Outbound{rooms: rooms, chat: chat, notify: notify, secret: eventIDSecret}
+	return &Outbound{rooms: rooms, chat: chat, notify: notify, secret: eventIDSecret, txRoute: txRouteID}
 }
 
 var _ queue.SubscribeWorker = (*Outbound)(nil)
@@ -52,6 +54,13 @@ func (o *Outbound) Handle(ctx context.Context, _ map[string]string, payload []by
 		return nil
 	}
 	log = log.WithField("notification_id", notification.GetId())
+
+	// This queue belongs to one route: anything else on it is a misconfiguration, never posted.
+	if notification.GetRouteId() != o.txRoute {
+		log.WithField("route_id", notification.GetRouteId()).WithField("expected_route_id", o.txRoute).
+			Error("notification is not on this worker's route, refusing to post it")
+		return nil
+	}
 
 	profileID := notification.GetRecipient().GetProfileId()
 	if profileID == "" {
@@ -99,7 +108,15 @@ func (o *Outbound) deliver(ctx context.Context, n *notificationv1.Notification, 
 		err = o.send(ctx, roomID, n)
 	}
 	if err != nil {
-		return sendRefused(ctx, err), err
+		permanent := sendRefused(ctx, err)
+		var ack *ackError
+		if !permanent && errors.As(err, &ack) {
+			// Chat refused the event itself and it will be retried (it answers "no
+			// subscription to room" with Internal): forget the cached room so the next
+			// delivery resolves it again instead of retrying a dead room for ever.
+			o.rooms.Evict(profileID)
+		}
+		return permanent, err
 	}
 	return false, nil
 }

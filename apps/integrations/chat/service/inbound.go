@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
@@ -10,6 +11,7 @@ import (
 	chatv1 "buf.build/gen/go/stawi/chat/protocolbuffers/go/chat/v1"
 	"github.com/antinvestor/service-notification/pkg/utility"
 	"github.com/pitabwire/frame/v3/queue"
+	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/util"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -55,7 +57,8 @@ func (i *Inbound) Handle(ctx context.Context, _ map[string]string, payload []byt
 
 	var fact roomEventFact
 	if err := json.Unmarshal(payload, &fact); err != nil {
-		log.WithError(err).Error("failed to decode room event fact, dropping")
+		// Never the error itself: it can quote the payload, which holds a person's text.
+		log.WithField("error_type", fmt.Sprintf("%T", err)).Error("failed to decode room event fact, dropping")
 		return nil
 	}
 	log = log.WithField("event_id", fact.EventID)
@@ -72,11 +75,19 @@ func (i *Inbound) Handle(ctx context.Context, _ map[string]string, payload []byt
 
 	var body chatv1.Payload
 	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(fact.Payload, &body); err != nil {
-		log.WithError(err).Error("failed to decode text payload, dropping")
+		log.WithField("error_type", fmt.Sprintf("%T", err)).Error("failed to decode text payload, dropping")
 		return nil
 	}
 	text := body.GetText().GetBody()
 	if text == "" {
+		return nil
+	}
+
+	// The fact's tenancy travels in the message's claims (chat sets them; Frame copies them
+	// into the queue headers). Without it the message would be received in the integration's
+	// own tenancy, so it is dropped.
+	if claims := security.ClaimsFromContext(ctx); claims == nil || claims.GetTenantID() == "" || claims.GetPartitionID() == "" {
+		log.Error("room event carries no tenant or partition, dropping the message")
 		return nil
 	}
 

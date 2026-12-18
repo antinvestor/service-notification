@@ -14,16 +14,19 @@ import (
 
 const roomName = "Overdo"
 
+const txRoute = "overdo-chat"
+
 func newOutbound(t *testing.T, chat *fakeChat, notif *fakeNotification) *Outbound {
 	t.Helper()
 	cli := chat.client(t)
-	return NewOutbound(NewRoomResolver(cli, roomName, 100), cli, notif.client(t), testSecret)
+	return NewOutbound(NewRoomResolver(cli, roomName, 100), cli, notif.client(t), testSecret, txRoute)
 }
 
 func payloadOf(t *testing.T, id, profileID, text string) []byte {
 	t.Helper()
 	raw, err := proto.Marshal(&notificationv1.Notification{
 		Id:        id,
+		RouteId:   txRoute,
 		Recipient: &commonv1.ContactLink{ProfileId: profileID},
 		Data:      text,
 	})
@@ -223,6 +226,42 @@ func TestStaleRoomInAckIsReResolved(t *testing.T) {
 	require.Equal(t, mustEventID(t, nid2, ""), events[1].GetId())
 	statuses, _ := notif.snapshot()
 	require.Equal(t, commonv1.STATUS_SUCCESSFUL, statuses[len(statuses)-1].GetStatus())
+}
+
+// Chat answers a room we are no longer in with Internal in the ack; the cached room is
+// forgotten so the retry resolves it again instead of repeating the dead one for ever.
+func TestRetriedAckErrorEvictsTheCachedRoom(t *testing.T) {
+	t.Parallel()
+	chat, notif := newFakeChat(), &fakeNotification{}
+	chat.roomFor = func(profileID string, call int) (string, error) {
+		if call == 1 {
+			return "old-" + profileID, nil
+		}
+		return "new-" + profileID, nil
+	}
+	out := newOutbound(t, chat, notif)
+	setAckErrs(chat, connect.NewError(connect.CodeInternal, "no subscription to room"))
+	require.Error(t, out.Handle(context.Background(), nil, payloadOf(t, nid1, "p1", "a")), "retried")
+
+	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, nid1, "p1", "a")))
+	rooms, events := chat.snapshot()
+	require.Len(t, rooms, 2, "the room was resolved again")
+	require.Equal(t, "new-p1", events[len(events)-1].GetRoomId())
+}
+
+// A notification on another route is never posted.
+func TestNotificationOnAnotherRouteIsRefused(t *testing.T) {
+	t.Parallel()
+	chat, notif := newFakeChat(), &fakeNotification{}
+	out := newOutbound(t, chat, notif)
+	raw, err := proto.Marshal(&notificationv1.Notification{
+		Id: nid1, RouteId: "some-other-route", Recipient: &commonv1.ContactLink{ProfileId: "p1"}, Data: "hi"})
+	require.NoError(t, err)
+
+	require.NoError(t, out.Handle(context.Background(), nil, raw))
+	rooms, events := chat.snapshot()
+	require.Empty(t, rooms)
+	require.Empty(t, events)
 }
 
 func TestRefusedAgainAfterReResolveIsPermanent(t *testing.T) {

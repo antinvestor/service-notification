@@ -22,10 +22,10 @@ const (
 type ChatConfig struct {
 	config.ConfigurationDefault
 
-	ChatServiceURI                           string        `envDefault:"127.0.0.1:7005" env:"CHAT_SERVICE_URI"`
+	ChatServiceURI                           string        `envDefault:"" env:"CHAT_SERVICE_URI"`
 	ChatServiceWorkloadAPITargetPath         string        `envDefault:"/ns/chat/sa/service-chat" env:"CHAT_SERVICE_WORKLOAD_API_TARGET_PATH"`
 	ChatHTTPTimeout                          time.Duration `envDefault:"10s" env:"CHAT_HTTP_TIMEOUT"`
-	NotificationServiceURI                   string        `envDefault:"127.0.0.1:7005" env:"NOTIFICATION_SERVICE_URI"`
+	NotificationServiceURI                   string        `envDefault:"" env:"NOTIFICATION_SERVICE_URI"`
 	NotificationServiceWorkloadAPITargetPath string        `envDefault:"/ns/notifications/sa/service-notification" env:"NOTIFICATION_SERVICE_WORKLOAD_API_TARGET_PATH"`
 
 	// TxRouteID is the send route this deployment serves; TxQueueURI is that route's queue.

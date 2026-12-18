@@ -107,7 +107,7 @@ func TestOutboundWithAnInvalidNotificationIDIsFailed(t *testing.T) {
 	t.Parallel()
 	chat, notif := newFakeChat(), &fakeNotification{}
 	out := newOutbound(t, chat, notif)
-	raw, err := proto.Marshal(&notificationv1.Notification{Id: "n1", Recipient: &commonv1.ContactLink{ProfileId: "p1"}, Data: "hi"})
+	raw, err := proto.Marshal(&notificationv1.Notification{Id: "n1", RouteId: txRoute, Recipient: &commonv1.ContactLink{ProfileId: "p1"}, Data: "hi"})
 	require.NoError(t, err)
 
 	require.NoError(t, out.Handle(context.Background(), nil, raw))
