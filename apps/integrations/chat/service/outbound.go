@@ -1,0 +1,172 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+
+	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
+	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
+	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
+	"buf.build/gen/go/stawi/chat/connectrpc/go/v2/chat/v1/chatv1connect"
+	chatv1 "buf.build/gen/go/stawi/chat/protocolbuffers/go/chat/v1"
+	"connectrpc.com/connect/v2"
+	"github.com/pitabwire/frame/v3/queue"
+	"github.com/pitabwire/util"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
+)
+
+const xidAlphabet = "0123456789abcdefghijklmnopqrstuv"
+
+// xidFrom derives a chat event id (an xid: 12 bytes as 20 base32hex characters) from a
+// notification id. The same notification always yields the same event id, and chat
+// treats a send with an id it already holds as the same event, so redelivery cannot
+// post twice.
+func xidFrom(notificationID string) string {
+	return deterministicXID("overdo-chat", notificationID)
+}
+
+// deterministicXID hashes a namespaced key into a valid xid.
+func deterministicXID(namespace, key string) string {
+	sum := sha256.Sum256([]byte(namespace + ":" + key))
+	raw := sum[:12]
+
+	// xid encoding: 12 bytes -> 20 characters of 5 bits each (the last carries 4).
+	out := make([]byte, 20)
+	var bits uint
+	var acc uint32
+	idx := 0
+	for _, b := range raw {
+		acc = acc<<8 | uint32(b)
+		bits += 8
+		for bits >= 5 && idx < len(out) {
+			bits -= 5
+			out[idx] = xidAlphabet[(acc>>bits)&0x1f]
+			idx++
+		}
+	}
+	if idx < len(out) {
+		out[idx] = xidAlphabet[(acc<<(5-bits))&0x1f]
+	}
+	return string(out)
+}
+
+// Outbound posts notifications on the chat route into the recipient's bot room.
+type Outbound struct {
+	rooms  *RoomResolver
+	chat   chatv1connect.ChatServiceClient
+	notify notificationv1connect.NotificationServiceClient
+}
+
+// NewOutbound returns the subscriber worker for the chat route's queue.
+func NewOutbound(
+	rooms *RoomResolver,
+	chat chatv1connect.ChatServiceClient,
+	notify notificationv1connect.NotificationServiceClient,
+) *Outbound {
+	return &Outbound{rooms: rooms, chat: chat, notify: notify}
+}
+
+var _ queue.SubscribeWorker = (*Outbound)(nil)
+
+// Handle delivers one notification. Permanent problems (no recipient, unknown profile)
+// are reported as failed and acknowledged; anything else is reported as failed and
+// returned so the queue redelivers, which the deterministic event id makes safe.
+func (o *Outbound) Handle(ctx context.Context, _ map[string]string, payload []byte) error {
+	log := util.Log(ctx).WithField("type", "chat.message.send")
+	defer log.Release()
+
+	notification := &notificationv1.Notification{}
+	if err := proto.Unmarshal(payload, notification); err != nil {
+		log.WithError(err).Error("failed to unmarshal notification, dropping")
+		return nil
+	}
+	log = log.WithField("notification_id", notification.GetId())
+
+	profileID := notification.GetRecipient().GetProfileId()
+	if profileID == "" {
+		o.reportFailed(ctx, notification.GetId(), errors.New("recipient has no profile id"))
+		return nil
+	}
+
+	err := o.deliver(ctx, notification, profileID)
+	if err == nil {
+		o.report(ctx, &commonv1.StatusUpdateRequest{
+			Id: notification.GetId(), State: commonv1.STATE_ACTIVE, Status: commonv1.STATUS_SUCCESSFUL,
+			Extras: extras(map[string]any{"channel": "chat"}),
+		})
+		return nil
+	}
+
+	o.reportFailed(ctx, notification.GetId(), err)
+	if permanent(err) {
+		log.WithError(err).Warn("chat delivery failed permanently")
+		return nil
+	}
+	log.WithError(err).Warn("chat delivery failed, will be retried")
+	return err
+}
+
+func (o *Outbound) deliver(ctx context.Context, n *notificationv1.Notification, profileID string) error {
+	roomID, err := o.rooms.Resolve(ctx, profileID)
+	if err != nil {
+		return err
+	}
+
+	err = o.send(ctx, roomID, n)
+	if connect.CodeOf(err) == connect.CodeNotFound {
+		// The cached room no longer exists: ask chat once more.
+		o.rooms.Evict(profileID)
+		if roomID, err = o.rooms.Resolve(ctx, profileID); err != nil {
+			return err
+		}
+		err = o.send(ctx, roomID, n)
+	}
+	return err
+}
+
+func (o *Outbound) send(ctx context.Context, roomID string, n *notificationv1.Notification) error {
+	_, err := o.chat.SendEvent(ctx, &chatv1.SendEventRequest{Event: []*chatv1.RoomEvent{{
+		Id:     xidFrom(n.GetId()),
+		RoomId: roomID,
+		Type:   chatv1.RoomEventType_ROOM_EVENT_TYPE_MESSAGE,
+		Payload: &chatv1.Payload{
+			Type: chatv1.PayloadType_PAYLOAD_TYPE_TEXT,
+			Data: &chatv1.Payload_Text{Text: &chatv1.TextContent{Body: n.GetData(), Format: "plain"}},
+		},
+	}}})
+	if err != nil {
+		return fmt.Errorf("send chat event: %w", err)
+	}
+	return nil
+}
+
+// permanent reports whether retrying cannot help: chat does not know the person.
+func permanent(err error) bool {
+	switch connect.CodeOf(err) {
+	case connect.CodeNotFound, connect.CodeInvalidArgument, connect.CodePermissionDenied:
+		return true
+	default:
+		return false
+	}
+}
+
+func (o *Outbound) reportFailed(ctx context.Context, id string, cause error) {
+	o.report(ctx, &commonv1.StatusUpdateRequest{
+		Id: id, State: commonv1.STATE_INACTIVE, Status: commonv1.STATUS_FAILED,
+		Extras: extras(map[string]any{"channel": "chat", "error": cause.Error()}),
+	})
+}
+
+func (o *Outbound) report(ctx context.Context, req *commonv1.StatusUpdateRequest) {
+	if _, err := o.notify.StatusUpdate(ctx, req); err != nil {
+		util.Log(ctx).WithError(err).WithField("notification_id", req.GetId()).Warn("could not report status")
+	}
+}
+
+func extras(values map[string]any) *structpb.Struct {
+	s, _ := structpb.NewStruct(values)
+	return s
+}
