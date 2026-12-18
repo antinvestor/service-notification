@@ -19,11 +19,12 @@ func factJSON(t *testing.T, eventID, profileID string, payload *chatv1.Payload) 
 	raw, err := protojson.Marshal(payload)
 	require.NoError(t, err)
 	out, err := json.Marshal(map[string]any{
-		"event_id":     eventID,
-		"room_id":      "room-1",
-		"profile_id":   profileID,
-		"payload_type": payload.GetType().String(),
-		"payload":      json.RawMessage(raw),
+		"event_id":        eventID,
+		"room_id":         "room-1",
+		"profile_id":      profileID,
+		"room_event_type": "ROOM_EVENT_TYPE_MESSAGE",
+		"payload_type":    payload.GetType().String(),
+		"payload":         json.RawMessage(raw),
 	})
 	require.NoError(t, err)
 	return out
@@ -86,4 +87,21 @@ func TestReceiveErrorRedelivers(t *testing.T) {
 	_, received := notif.snapshot()
 	require.Len(t, received, 1)
 	require.Equal(t, deterministicXID("chat-inbound", "ev1"), received[0].GetId())
+}
+
+func TestNonMessageTextFactIsIgnored(t *testing.T) {
+	t.Parallel()
+	notif := &fakeNotification{}
+	in := NewInbound(notif.client(t), rxRoute)
+
+	raw := factJSON(t, "ev1", "p1", textPayload("edit"))
+	var fact map[string]any
+	require.NoError(t, json.Unmarshal(raw, &fact))
+	fact["room_event_type"] = "ROOM_EVENT_TYPE_EVENT"
+	raw, err := json.Marshal(fact)
+	require.NoError(t, err)
+
+	require.NoError(t, in.Handle(context.Background(), nil, raw))
+	_, received := notif.snapshot()
+	require.Empty(t, received)
 }

@@ -31,8 +31,9 @@ from the notification id, so a redelivered notification never posts twice.
 
 ## Permissions
 
-The integration's service account needs `notification_send` (inbound `Receive`) and
-`notification_status_update` (`StatusUpdate`) on the notification service, and the right
-to create bot rooms and send events in chat. Notification ids on inbound messages are
-valid xids derived from the chat event id, because the notification service
-deduplicates a repeated id only when it is a valid xid.
+On chat the service account needs `room_create`, `room_view`, `stawi_room_resolve`,
+`event_send` and `stawi_card_post`. On the notification service it needs
+`notification_send` (inbound `Receive`) and `notification_status_update`
+(`StatusUpdate`). Inbound notification ids are valid xids derived from the chat event id,
+because the notification service deduplicates a repeated id only when it is a valid xid.
+Text over chat's 10,000 character limit is refused by chat and reported as failed.

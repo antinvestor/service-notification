@@ -15,14 +15,17 @@ import (
 )
 
 const (
-	channelChat     = "chat"
-	payloadTypeText = "PAYLOAD_TYPE_TEXT"
+	channelChat      = "chat"
+	payloadTypeText  = "PAYLOAD_TYPE_TEXT"
+	roomEventMessage = "ROOM_EVENT_TYPE_MESSAGE"
 )
 
 // roomEventFact is the part of chat's RoomEventPublishedFact this service reads.
 type roomEventFact struct {
 	EventID          string          `json:"event_id"`
+	RoomID           string          `json:"room_id"`
 	ProfileID        string          `json:"profile_id"`
+	RoomEventType    string          `json:"room_event_type"`
 	PayloadType      string          `json:"payload_type"`
 	Payload          json.RawMessage `json:"payload"`
 	PayloadTruncated bool            `json:"payload_truncated"`
@@ -57,7 +60,12 @@ func (i *Inbound) Handle(ctx context.Context, _ map[string]string, payload []byt
 	}
 	log = log.WithField("event_id", fact.EventID)
 
-	if fact.PayloadType != payloadTypeText || fact.EventID == "" || fact.ProfileID == "" || fact.PayloadTruncated {
+	if fact.PayloadTruncated {
+		log.WithField("room_id", fact.RoomID).Warn("dropping a truncated room event; its text is not in the fact")
+		return nil
+	}
+	if fact.RoomEventType != roomEventMessage || fact.PayloadType != payloadTypeText ||
+		fact.EventID == "" || fact.ProfileID == "" {
 		log.WithField("payload_type", fact.PayloadType).Debug("ignoring room event")
 		return nil
 	}

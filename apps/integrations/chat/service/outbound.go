@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
@@ -71,9 +72,10 @@ func NewOutbound(
 
 var _ queue.SubscribeWorker = (*Outbound)(nil)
 
-// Handle delivers one notification. Permanent problems (no recipient, unknown profile)
-// are reported as failed and acknowledged; anything else is reported as failed and
-// returned so the queue redelivers, which the deterministic event id makes safe.
+// Handle delivers one notification. A refusal that retrying cannot cure (no such person,
+// no recipient, text chat will not take) is reported failed and acknowledged; anything
+// else is reported as still active and returned so the queue redelivers, which the
+// deterministic event id makes safe.
 func (o *Outbound) Handle(ctx context.Context, _ map[string]string, payload []byte) error {
 	log := util.Log(ctx).WithField("type", "chat.message.send")
 	defer log.Release()
@@ -91,7 +93,7 @@ func (o *Outbound) Handle(ctx context.Context, _ map[string]string, payload []by
 		return nil
 	}
 
-	err := o.deliver(ctx, notification, profileID)
+	isPermanent, err := o.deliver(ctx, notification, profileID)
 	if err == nil {
 		o.report(ctx, &commonv1.StatusUpdateRequest{
 			Id: notification.GetId(), State: commonv1.STATE_ACTIVE, Status: commonv1.STATUS_SUCCESSFUL,
@@ -100,36 +102,56 @@ func (o *Outbound) Handle(ctx context.Context, _ map[string]string, payload []by
 		return nil
 	}
 
-	o.reportFailed(ctx, notification.GetId(), err)
-	if permanent(err) {
+	if isPermanent {
+		o.reportFailed(ctx, notification.GetId(), err)
 		log.WithError(err).Warn("chat delivery failed permanently")
 		return nil
 	}
+	o.report(ctx, &commonv1.StatusUpdateRequest{
+		Id: notification.GetId(), State: commonv1.STATE_ACTIVE, Status: commonv1.STATUS_UNKNOWN,
+		Extras: extras(map[string]any{"channel": "chat", "error": err.Error()}),
+	})
 	log.WithError(err).Warn("chat delivery failed, will be retried")
 	return err
 }
 
-func (o *Outbound) deliver(ctx context.Context, n *notificationv1.Notification, profileID string) error {
+// deliver posts the notification and reports whether a failure is permanent.
+func (o *Outbound) deliver(ctx context.Context, n *notificationv1.Notification, profileID string) (bool, error) {
 	roomID, err := o.rooms.Resolve(ctx, profileID)
 	if err != nil {
-		return err
+		switch connect.CodeOf(err) {
+		case connect.CodePermissionDenied, connect.CodeUnauthenticated:
+			// This service is not allowed to open rooms: an operator problem, never the
+			// person's, so the message waits for the fix instead of being dropped.
+			util.Log(ctx).WithError(err).Error("chat refused this service's credentials resolving a bot room")
+			return false, err
+		case connect.CodeNotFound, connect.CodeInvalidArgument:
+			return true, err
+		default:
+			return false, err
+		}
 	}
 
 	err = o.send(ctx, roomID, n)
-	if connect.CodeOf(err) == connect.CodeNotFound {
-		// The cached room no longer exists: ask chat once more.
+	if code := connect.CodeOf(err); code == connect.CodeNotFound || code == connect.CodePermissionDenied {
+		// Chat answers a room that is gone as not found or permission denied. Ask for
+		// the room once more and resend under the same event id.
 		o.rooms.Evict(profileID)
 		if roomID, err = o.rooms.Resolve(ctx, profileID); err != nil {
-			return err
+			return false, err
 		}
 		err = o.send(ctx, roomID, n)
 	}
-	return err
+	if err != nil {
+		return sendRefused(err), err
+	}
+	return false, nil
 }
 
 func (o *Outbound) send(ctx context.Context, roomID string, n *notificationv1.Notification) error {
-	_, err := o.chat.SendEvent(ctx, &chatv1.SendEventRequest{Event: []*chatv1.RoomEvent{{
-		Id:     xidFrom(n.GetId()),
+	eventID := xidFrom(n.GetId())
+	resp, err := o.chat.SendEvent(ctx, &chatv1.SendEventRequest{Event: []*chatv1.RoomEvent{{
+		Id:     eventID,
 		RoomId: roomID,
 		Type:   chatv1.RoomEventType_ROOM_EVENT_TYPE_MESSAGE,
 		Payload: &chatv1.Payload{
@@ -140,11 +162,23 @@ func (o *Outbound) send(ctx context.Context, roomID string, n *notificationv1.No
 	if err != nil {
 		return fmt.Errorf("send chat event: %w", err)
 	}
-	return nil
+
+	// Chat answers OK and reports each event's outcome in its ack.
+	for _, ack := range resp.GetAck() {
+		if !slices.Contains(ack.GetEventId(), eventID) {
+			continue
+		}
+		if detail := ack.GetError(); detail != nil {
+			return fmt.Errorf("chat refused event: %w", connect.NewError(connect.Code(uint32(detail.GetCode())), detail.GetMessage()))
+		}
+		return nil
+	}
+	return connect.NewError(connect.CodeUnavailable, "chat did not acknowledge the event")
 }
 
-// permanent reports whether retrying cannot help: chat does not know the person.
-func permanent(err error) bool {
+// sendRefused reports whether chat's refusal of an event is final: the text or the
+// target is wrong (a text over chat's limit is InvalidArgument), not chat unwell.
+func sendRefused(err error) bool {
 	switch connect.CodeOf(err) {
 	case connect.CodeNotFound, connect.CodeInvalidArgument, connect.CodePermissionDenied:
 		return true

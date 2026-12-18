@@ -150,7 +150,8 @@ func TestTransientSendErrorIsFailedAndRedelivers(t *testing.T) {
 	require.Error(t, err)
 	statuses, _ := notif.snapshot()
 	require.Len(t, statuses, 1)
-	require.Equal(t, commonv1.STATUS_FAILED, statuses[0].GetStatus())
+	require.Equal(t, commonv1.STATUS_UNKNOWN, statuses[0].GetStatus())
+	require.Equal(t, commonv1.STATE_ACTIVE, statuses[0].GetState())
 
 	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "hi")))
 	_, events := chat.snapshot()
@@ -165,5 +166,111 @@ func TestNotificationWithoutRecipientIsFailed(t *testing.T) {
 	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "", "hi")))
 	statuses, _ := notif.snapshot()
 	require.Len(t, statuses, 1)
+	require.Equal(t, commonv1.STATUS_FAILED, statuses[0].GetStatus())
+}
+
+func setAckErrs(chat *fakeChat, errs ...error) {
+	chat.mu.Lock()
+	defer chat.mu.Unlock()
+	chat.ackErrs = errs
+}
+
+func TestAckInternalErrorRedeliversAndIsNotSuccess(t *testing.T) {
+	t.Parallel()
+	chat, notif := newFakeChat(), &fakeNotification{}
+	setAckErrs(chat, connect.NewError(connect.CodeInternal, "boom"))
+	out := newOutbound(t, chat, notif)
+
+	require.Error(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "hi")))
+	statuses, _ := notif.snapshot()
+	require.Len(t, statuses, 1)
+	require.Equal(t, commonv1.STATUS_UNKNOWN, statuses[0].GetStatus())
+	require.Equal(t, commonv1.STATE_ACTIVE, statuses[0].GetState())
+}
+
+func TestAckInvalidArgumentIsFailedAndAcked(t *testing.T) {
+	t.Parallel()
+	chat, notif := newFakeChat(), &fakeNotification{}
+	setAckErrs(chat, connect.NewError(connect.CodeInvalidArgument, "text too long"))
+	out := newOutbound(t, chat, notif)
+
+	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "hi")))
+	statuses, _ := notif.snapshot()
+	require.Len(t, statuses, 1)
+	require.Equal(t, commonv1.STATUS_FAILED, statuses[0].GetStatus())
+	require.Equal(t, commonv1.STATE_INACTIVE, statuses[0].GetState())
+}
+
+func TestMissingAckIsTransient(t *testing.T) {
+	t.Parallel()
+	chat, notif := newFakeChat(), &fakeNotification{}
+	chat.noAck = true
+	out := newOutbound(t, chat, notif)
+
+	require.Error(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "hi")))
+	statuses, _ := notif.snapshot()
+	require.Equal(t, commonv1.STATUS_UNKNOWN, statuses[0].GetStatus())
+}
+
+func TestStaleRoomInAckIsReResolved(t *testing.T) {
+	t.Parallel()
+	chat, notif := newFakeChat(), &fakeNotification{}
+	chat.roomFor = func(profileID string, call int) (string, error) {
+		if call == 1 {
+			return "old-" + profileID, nil
+		}
+		return "new-" + profileID, nil
+	}
+	out := newOutbound(t, chat, notif)
+	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "a")))
+
+	setAckErrs(chat, connect.NewError(connect.CodePermissionDenied, "no such room"))
+	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, "n2", "p1", "b")))
+
+	rooms, events := chat.snapshot()
+	require.Len(t, rooms, 2)
+	require.Len(t, events, 2)
+	require.Equal(t, "new-p1", events[1].GetRoomId())
+	require.Equal(t, xidFrom("n2"), events[1].GetId())
+	statuses, _ := notif.snapshot()
+	require.Equal(t, commonv1.STATUS_SUCCESSFUL, statuses[len(statuses)-1].GetStatus())
+}
+
+func TestRefusedAgainAfterReResolveIsPermanent(t *testing.T) {
+	t.Parallel()
+	chat, notif := newFakeChat(), &fakeNotification{}
+	setAckErrs(chat,
+		connect.NewError(connect.CodePermissionDenied, "no"),
+		connect.NewError(connect.CodePermissionDenied, "still no"))
+	out := newOutbound(t, chat, notif)
+
+	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "hi")))
+	statuses, _ := notif.snapshot()
+	require.Equal(t, commonv1.STATUS_FAILED, statuses[len(statuses)-1].GetStatus())
+}
+
+func TestCreateRoomMisconfigurationIsTransient(t *testing.T) {
+	t.Parallel()
+	for _, code := range []connect.Code{connect.CodePermissionDenied, connect.CodeUnauthenticated} {
+		chat, notif := newFakeChat(), &fakeNotification{}
+		chat.roomFor = func(string, int) (string, error) { return "", connect.NewError(code, "service not allowed") }
+		out := newOutbound(t, chat, notif)
+
+		require.Error(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "hi")), code.String())
+		statuses, _ := notif.snapshot()
+		require.Equal(t, commonv1.STATUS_UNKNOWN, statuses[0].GetStatus())
+	}
+}
+
+func TestCreateRoomInvalidArgumentIsPermanent(t *testing.T) {
+	t.Parallel()
+	chat, notif := newFakeChat(), &fakeNotification{}
+	chat.roomFor = func(string, int) (string, error) {
+		return "", connect.NewError(connect.CodeInvalidArgument, "bad profile")
+	}
+	out := newOutbound(t, chat, notif)
+
+	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "hi")))
+	statuses, _ := notif.snapshot()
 	require.Equal(t, commonv1.STATUS_FAILED, statuses[0].GetStatus())
 }

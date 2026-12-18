@@ -24,7 +24,9 @@ type fakeChat struct {
 	rooms       []*chatv1.CreateRoomRequest
 	events      []*chatv1.RoomEvent
 	roomFor     func(profileID string, call int) (string, error)
-	sendErrs    []error // consumed one per SendEvent call
+	sendErrs    []error // RPC errors, consumed one per SendEvent call
+	ackErrs     []error // per-event ack errors, consumed one per SendEvent call
+	noAck       bool
 	createCalls map[string]int
 }
 
@@ -60,8 +62,25 @@ func (f *fakeChat) SendEvent(_ context.Context, req *chatv1.SendEventRequest) (*
 			return nil, err
 		}
 	}
-	f.events = append(f.events, req.GetEvent()...)
-	return &chatv1.SendEventResponse{}, nil
+	var ackErr error
+	if len(f.ackErrs) > 0 {
+		ackErr = f.ackErrs[0]
+		f.ackErrs = f.ackErrs[1:]
+	}
+	resp := &chatv1.SendEventResponse{}
+	for _, ev := range req.GetEvent() {
+		if f.noAck {
+			continue
+		}
+		ack := &chatv1.AckEvent{RoomId: ev.GetRoomId(), EventId: []string{ev.GetId()}}
+		if ackErr != nil {
+			ack.Error = &commonv1.ErrorDetail{Code: int32(connect.CodeOf(ackErr)), Message: ackErr.Error()}
+		} else {
+			f.events = append(f.events, ev)
+		}
+		resp.Ack = append(resp.Ack, ack)
+	}
+	return resp, nil
 }
 
 func (f *fakeChat) snapshot() ([]*chatv1.CreateRoomRequest, []*chatv1.RoomEvent) {
