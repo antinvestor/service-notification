@@ -62,6 +62,41 @@ func PriorityChannels(channels []string) []string {
 // notification's own partition.
 func (event *NotificationOutRoute) routeNotification(ctx context.Context, n *models.Notification,
 	channelTypes []string) (*models.Route, string, bool, error) {
+	route, channel, fallback, err := event.pickRoute(ctx, n, channelTypes)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if !event.routeAllowed(n, route, channel) {
+		util.Log(ctx).WithFields(map[string]any{
+			"notification_id": n.GetID(), "route_id": route.GetID(),
+			"tenant_id": n.TenantID, "partition_id": n.PartitionID,
+			"route_tenant_id": route.TenantID, "route_partition_id": route.PartitionID,
+		}).Warn("notification names a route of another partition; refused")
+		return nil, "", false, fmt.Errorf("%w: route %s", ErrRouteNotAllowed, route.GetID())
+	}
+	return route, channel, fallback, nil
+}
+
+// ErrRouteNotAllowed is returned for a route the notification may not be sent on: one
+// owned by another partition, other than the platform's route for sign-in codes.
+var ErrRouteNotAllowed = errors.New("route belongs to another partition")
+
+// routeAllowed reports whether n may leave on route: a route of n's own partition, or, for
+// a sign-in code, the priority partition's route of a priority channel. The integration
+// sends with the credentials of the partition owning the route, so a notification must
+// never name another partition's route.
+func (event *NotificationOutRoute) routeAllowed(n *models.Notification, route *models.Route, channel string) bool {
+	if route.TenantID == n.TenantID && route.PartitionID == n.PartitionID {
+		return true
+	}
+	return event.priorityPartition != "" && route.PartitionID == event.priorityPartition && n.OptOutExempt &&
+		slices.Contains(priorityRouteChannels, channel)
+}
+
+// pickRoute chooses the route as routeNotification describes, before its partition is
+// checked.
+func (event *NotificationOutRoute) pickRoute(ctx context.Context, n *models.Notification,
+	channelTypes []string) (*models.Route, string, bool, error) {
 	priorityChannels := PriorityChannels(channelTypes)
 	if event.priorityPartition != "" && n.OptOutExempt && n.RouteID == "" && n.PartitionID != event.priorityPartition &&
 		len(priorityChannels) > 0 && (n.NotificationType == "" || slices.Contains(priorityChannels, n.NotificationType)) {
@@ -175,7 +210,7 @@ func (event *NotificationOutRoute) Execute(ctx context.Context, payload any) err
 	if err != nil {
 		logger.WithError(err).Error("could not route notification")
 
-		if errors.Is(err, ErrNoRouteMatched) {
+		if errors.Is(err, ErrNoRouteMatched) || errors.Is(err, ErrRouteNotAllowed) {
 			extra := data.JSONMap{
 				"error": err.Error(),
 				"step":  "route_notification",
