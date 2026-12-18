@@ -20,6 +20,10 @@ buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-202612042105
 buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.12-20261204210525-474a40234d2e.2/go.mod h1:TCt1lluMFnctISJXvkIQ4x3ABrPuUKCWKyjKdkJNBpw=
 buf.build/gen/go/gnostic/gnostic/protocolbuffers/go v1.36.12-20230414000709-087bc8072ce4.2 h1:ZXEI+qE54FRhRcNAJOpvwU6CLLTgF4Etr87l3qECkcI=
 buf.build/gen/go/gnostic/gnostic/protocolbuffers/go v1.36.12-20230414000709-087bc8072ce4.2/go.mod h1:Y6uGzulgNTMSJafTYzhV2xKPPiUnSoE1AStyVM9mBbI=
+buf.build/gen/go/stawi/chat/connectrpc/go/v2 v2.0.1-20261020134229-99e7af4fee39.1 h1:sd1W58XYrVA7gqyD9weeQfiVAzKHKTAov4Mpbm+okxI=
+buf.build/gen/go/stawi/chat/connectrpc/go/v2 v2.0.1-20261020134229-99e7af4fee39.1/go.mod h1:VmAejLuwg3Bwmy9qBPA0U1Go+Uc7G7gMrPiIxRjawQM=
+buf.build/gen/go/stawi/chat/protocolbuffers/go v1.36.12-20261020134229-99e7af4fee39.2 h1:xgfisbDrku9cPFfh1rlWXie8JL6wbKcxwE4wfOoP+/I=
+buf.build/gen/go/stawi/chat/protocolbuffers/go v1.36.12-20261020134229-99e7af4fee39.2/go.mod h1:FBQcHFOaIo3xdlVxWID99nkpQ3oNWJ2HC9bEDT/CECQ=
 buf.build/go/protovalidate v1.4.1 h1:G/AHf1EKrY9E0gXXxkPavEppwZe/7oAVq4rBbSWu0hQ=
 buf.build/go/protovalidate v1.4.1/go.mod h1:rwfPjgeCqK+DsDsBtLUNT1l5uoXl/0KFA632z3wlyCQ=
 cel.dev/cel-go v0.33.4 h1:9hd5BRPQZwj81qOddEXh0WhE1N3shkG3ad89pSqk+iU=
@@ -58,6 +62,8 @@ github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyU
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
 github.com/antinvestor/common/v3 v3.2.0 h1:BN0WMzyxKx8DSxQmhH5q8Ee91oXeKvTRtpI1MoSEv9A=
 github.com/antinvestor/common/v3 v3.2.0/go.mod h1:YmeYmQGJET2/eKVR57jCHyRRKXy4GdiiHu7XC3tlPJ8=
+github.com/antinvestor/service-trustage v0.6.5 h1:sZ+gojfVGQat7CWju3i5ZuOK/5gbZnpMV8SzJ8xfDBk=
+github.com/antinvestor/service-trustage v0.6.5/go.mod h1:b8oEFyoNDA1JUvLUulbvqrqCGm9GdI5faJaftIJ5v84=
 github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op h1:TfLnk/It42eZEgaWL/e+xBKBAhX9ru4mRn2+0Xeukmc=
 github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op/go.mod h1:FQyySiasQQM8735Ddel3MRojmy4dA1IqCeyJ5jmPMbI=
 github.com/antlr4-go/antlr/v4 v4.13.1 h1:SqQKkuVZ+zWkMMNkjy5FZe5mr5WURWnlpmOuzYWrPrQ=

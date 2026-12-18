@@ -162,6 +162,14 @@ type Notification struct {
 	StatusID string `gorm:"type:varchar(50)"`
 	Priority int32
 
+	// ReceivedAt is when the database first stored the row: its default, never set by the
+	// application, so no caller's clock or chosen id can move it. Retention goes by it, not
+	// by created_at, which Frame derives from the row's id and which an inbound id can
+	// therefore choose. Neither readable nor writable here: a readable defaulted column is
+	// added to every INSERT's RETURNING, which would fail every save on a new pod until
+	// the migration has added the column. Retention reads it with raw SQL.
+	ReceivedAt time.Time `gorm:"->:false;<-:false;not null;default:now()"`
+
 	// AttachmentsTrusted records that the caller was trusted to send attachments (the
 	// "ics" calendar): an internal or service caller. Set by the server at Send only.
 	AttachmentsTrusted bool `gorm:"not null;default:false"`
@@ -286,6 +294,7 @@ func (model *Notification) ToAPI(status *NotificationStatus, language *Language,
 		OutBound:    model.OutBound,
 		AutoRelease: model.IsReleased(),
 		RouteId:     model.RouteID,
+		ParentId:    model.ParentID,
 		Status:      status.ToAPI(),
 		Extras:      extra.ToProtoStruct(),
 		Priority:    notificationv1.PRIORITY(model.Priority),
@@ -464,6 +473,12 @@ type Route struct {
 	RouteType   string `gorm:"type:varchar(10)"`
 	Mode        string `gorm:"type:varchar(10)"`
 	Uri         string `gorm:"type:varchar(255)"`
+	// Ephemeral marks a route whose notifications are conversation traffic, not records:
+	// the retention job deletes them (and their statuses) once they are old enough.
+	// Neither readable nor writable here, for the same reason as Notification.ReceivedAt:
+	// routes keep working on the old schema until the migration has run. It is set by SQL
+	// (GitOps) and read by the retention queries.
+	Ephemeral bool `gorm:"->:false;<-:false;not null;default:false"`
 }
 
 // StatusExtraFallbackChannel is the status extra key an integration sets, together with

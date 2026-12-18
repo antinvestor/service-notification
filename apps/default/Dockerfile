@@ -1,5 +1,5 @@
 # ---------- Builder ----------
-FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
@@ -55,6 +55,7 @@ WORKDIR /
 
 COPY --from=builder /app/binary /notification
 COPY --from=builder /app/apps/default/migrations /migrations
+COPY --from=builder /app/apps/default/workflows /workflows
 
 # Run the service command by default when the container starts.
 ENTRYPOINT ["/notification"]

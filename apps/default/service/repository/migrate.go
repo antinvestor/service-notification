@@ -31,6 +31,9 @@ func Migrate(ctx context.Context, dbManager datastore.Manager, migrationPath str
 	if err := finishRoutingMarkers(ctx, dbPool); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	if err := finishRetentionIndexes(ctx, dbPool); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
 	return nil
 }
 
@@ -62,6 +65,9 @@ func addNotificationColumns(ctx context.Context, dbPool pool.Pool) error {
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS routing_claimed boolean NOT NULL DEFAULT false",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS attachments_trusted boolean NOT NULL DEFAULT false",
 			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS opt_out_exempt boolean NOT NULL DEFAULT false",
+			// now() is stable, not volatile, so on Postgres 11+ this is a catalog-only change:
+			// existing rows read the default as of this statement, no rewrite.
+			"ALTER TABLE notifications ADD COLUMN IF NOT EXISTS received_at timestamptz NOT NULL DEFAULT now()",
 		} {
 			if err := tx.Exec(stmt).Error; err != nil {
 				return fmt.Errorf("adding notification columns: %w", err)

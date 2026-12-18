@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/pitabwire/frame/v3/config"
@@ -33,7 +34,15 @@ type NotificationConfig struct {
 	RoutingClaimTimeout time.Duration `envDefault:"15m" env:"ROUTING_CLAIM_TIMEOUT"`
 	// RoutingSweepMaxAge is the oldest release the routing sweeper acts on.
 	RoutingSweepMaxAge time.Duration `envDefault:"1h" env:"ROUTING_SWEEP_MAX_AGE"`
-	PriorityTemplates  []string      `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
+	// RetentionAge is how old a notification on an ephemeral route must be to be deleted
+	// by the retention job; RetentionBatch bounds the notifications one run deletes.
+	RetentionAge   time.Duration `envDefault:"720h" env:"EPHEMERAL_RETENTION_AGE"`
+	RetentionBatch int           `envDefault:"5000" env:"EPHEMERAL_RETENTION_BATCH"`
+	// RetentionCallers are the service names (the service_name claim) allowed to run the
+	// retention endpoint. The job deletes across every tenant, so being some service
+	// account is not enough.
+	RetentionCallers  []string `envDefault:"service_trustage" env:"RETENTION_CALLERS" envSeparator:","`
+	PriorityTemplates []string `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
 	// PriorityRoutePartitionID, when set, is the partition whose WhatsApp send routes
 	// carry the sign-in codes (PRIORITY_TEMPLATES sent by internal services) of every
 	// partition: the platform's WhatsApp number. Email codes, and everything else, use
@@ -57,4 +66,22 @@ type NotificationConfig struct {
 	// EmailLayoutCacheTTL bounds how long a resolved email layout is reused. A change
 	// applies at once on the replica that made it and within this time on the others.
 	EmailLayoutCacheTTL time.Duration `envDefault:"2m" env:"EMAIL_LAYOUT_CACHE_TTL"`
+}
+
+// MinRetentionAge is the youngest retention age accepted: a shorter one would delete
+// messages people are still reading.
+const MinRetentionAge = 24 * time.Hour
+
+// MaxRetentionBatch bounds one delete transaction.
+const MaxRetentionBatch = 10000
+
+// ValidateRetention rejects a retention age under MinRetentionAge and a batch outside 1..MaxRetentionBatch.
+func (c *NotificationConfig) ValidateRetention() error {
+	if c.RetentionAge < MinRetentionAge {
+		return fmt.Errorf("EPHEMERAL_RETENTION_AGE must be at least %s, got %s", MinRetentionAge, c.RetentionAge)
+	}
+	if c.RetentionBatch < 1 || c.RetentionBatch > MaxRetentionBatch {
+		return fmt.Errorf("EPHEMERAL_RETENTION_BATCH must be between 1 and %d, got %d", MaxRetentionBatch, c.RetentionBatch)
+	}
+	return nil
 }

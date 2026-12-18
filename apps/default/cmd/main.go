@@ -22,6 +22,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/handlers"
 	"github.com/antinvestor/service-notification/apps/default/service/layouts"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
+	"github.com/antinvestor/service-notification/pkg/trustage"
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/frame/v3/security"
@@ -53,6 +54,10 @@ func main() {
 	if cfg.Name() == "" {
 		cfg.ServiceName = "service_notification"
 	}
+	if err = cfg.ValidateRetention(); err != nil {
+		util.Log(tmpCtx).WithError(err).Fatal("invalid retention configuration")
+		return
+	}
 
 	// Create service
 	ctx, svc := frame.NewServiceWithContext(
@@ -77,6 +82,14 @@ func main() {
 		business.ReportStoredHTMLTemplates(ctx, repository.NewTemplateDataRepository(ctx, dbPool, svc.WorkManager()))
 		return nil
 	})
+	// Retention of ephemeral routes runs only when trustage fires its schedule, so a
+	// secure deploy that cannot register it fails rather than keep chat traffic forever.
+	// It runs after the permission manifest: a trustage outage must not stop permissions
+	// being published (RunAfter holds whatever the order steps are registered or named in).
+	svc.Setup().RegisterFunc(trustage.StepName, func(ctx context.Context) error {
+		return trustage.SyncWorkflows(ctx, &cfg, "service-notification", cfg.IsRunSecurely())
+	})
+	svc.Setup().RunAfter(trustage.StepName, setup.NamePermissions)
 	defer svc.Stop(ctx)
 	log := util.Log(ctx)
 
@@ -151,7 +164,9 @@ func main() {
 		business.WithRoutingClaimTimeout(cfg.RoutingClaimTimeout))
 
 	// Setup Connect server
-	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness, layoutBusiness)
+	retention := business.NewRetention(repository.NewRetentionRepository(dbPool),
+		business.WithRetentionAge(cfg.RetentionAge), business.WithRetentionBatch(cfg.RetentionBatch))
+	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness, layoutBusiness, retention, cfg.RetentionCallers)
 
 	// Runtime only — permission manifests publish on the setup Job path above.
 	if timingErr := events2.ValidateRoutingTiming(cfg.RoutingClaimTimeout, cfg.RoutingSweepMaxAge); timingErr != nil {
@@ -225,7 +240,8 @@ func setupTenancyClient(
 
 // setupConnectServer initialises and configures the Connect RPC server.
 func setupConnectServer(ctx context.Context, sm security.Manager, workMan workerpool.Manager,
-	notificationBusiness business.NotificationBusiness, layoutBusiness business.LayoutBusiness) http.Handler {
+	notificationBusiness business.NotificationBusiness, layoutBusiness business.LayoutBusiness,
+	retention handlers.RetentionRunner, retentionCallers []string) http.Handler {
 
 	// Create handler with injected dependencies
 	implementation := handlers.NewNotificationServer(workMan, notificationBusiness)
@@ -268,6 +284,11 @@ func setupConnectServer(ctx context.Context, sm security.Manager, workMan worker
 		sm.GetAuthenticator(ctx))
 	mux.Handle(handlers.LayoutPathPrefix, layoutAPI)
 	mux.Handle(handlers.LayoutPathPrefix+"/", layoutAPI)
+
+	// Trustage fires the retention job. It deletes across tenants, so the caller must be
+	// authenticated and the handler admits only the services in RETENTION_CALLERS.
+	mux.Handle(handlers.RetentionPath,
+		httptor.AuthenticationMiddleware(handlers.NewRetentionServer(retention, retentionCallers), sm.GetAuthenticator(ctx)))
 
 	return mux
 }
