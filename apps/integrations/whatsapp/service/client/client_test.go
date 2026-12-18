@@ -19,6 +19,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	"github.com/antinvestor/service-notification/apps/integrations/whatsapp/config"
 	"github.com/antinvestor/service-notification/pkg/constants"
+	"github.com/antinvestor/service-notification/pkg/integration/credentials"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/structpb"
 )
@@ -445,6 +446,28 @@ func TestSendFromTheRoutesNumber(t *testing.T) {
 	_, err = cli.Send(context.Background(), headersFor("route-tx-platform"), textNotification("code 1234"))
 	require.NoError(t, err)
 	require.Equal(t, "/v21.0/111/messages", graph.last(t).path)
+}
+
+// Service-wide credentials never depend on the settings service, for either partition's
+// route: with none configured, every message still goes out as before.
+func TestSendServiceWideCredentialsWithoutSettings(t *testing.T) {
+	t.Parallel()
+
+	graph := &graphStub{status: http.StatusOK, body: acceptedResponse}
+	cli := newTestClient(t, graph)
+	cli.credentials = credentials.New(nil, "WhatsApp", "notification.whatsapp")
+	cli.cfg.AccessToken, cli.cfg.PhoneNumberID = "shared-token", "111"
+	cli.sendRoutes = config.ParsePairs("route-tx-stawicv=222")
+
+	for route, number := range map[string]string{"route-tx-stawicv": "222", "route-tx-platform": "111"} {
+		headers := headersFor(route)
+		headers[constants.RouteTenantIDHeaderName] = "t-route"
+		headers[constants.RoutePartitionIDHeaderName] = "p-route"
+		_, err := cli.Send(t.Context(), headers, textNotification("code 1234"))
+		require.NoError(t, err)
+		require.Equal(t, "/v21.0/"+number+"/messages", graph.last(t).path)
+		require.Equal(t, "Bearer shared-token", graph.last(t).auth)
+	}
 }
 
 func TestParsePairs(t *testing.T) {

@@ -92,7 +92,7 @@ func TestResolve(t *testing.T) {
 	require.Equal(t, int32(1), stub.calls.Load())
 
 	// Forget forces a fresh lookup.
-	resolver.Forget("route-1")
+	resolver.Forget(ctx, map[string]string{constants.RouteIDHeaderName: "route-1"})
 	_, err = resolver.Resolve(ctx, map[string]string{constants.RouteIDHeaderName: "route-1"})
 	require.NoError(t, err)
 	require.Equal(t, int32(2), stub.calls.Load())
