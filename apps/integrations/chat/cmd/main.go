@@ -11,6 +11,7 @@ import (
 	"github.com/antinvestor/common/v3/connection/options"
 	"github.com/antinvestor/common/v3/servicecatalog"
 	aconfig "github.com/antinvestor/service-notification/apps/integrations/chat/config"
+	"github.com/antinvestor/service-notification/apps/integrations/chat/service"
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/util"
@@ -48,9 +49,14 @@ func main() {
 		logger.WithError(err).Fatal("could not setup notification client")
 	}
 
-	_, _ = chatCli, notificationCli
+	rooms := service.NewRoomResolver(chatCli, cfg.BotRoomName, cfg.RoomCacheSize)
+	outbound := service.NewOutbound(rooms, chatCli, notificationCli)
+	inbound := service.NewInbound(notificationCli, cfg.RxRouteID)
 
-	svc.Init(ctx)
+	svc.Init(ctx,
+		frame.WithRegisterSubscriber(cfg.TxQueueName, cfg.TxQueueURI, outbound),
+		frame.WithRegisterSubscriber(cfg.InboundQueueName, cfg.InboundQueueURI, inbound),
+	)
 
 	logger.Info("Initiating chat integration server operations")
 	if err = svc.Run(ctx, ""); err != nil {
