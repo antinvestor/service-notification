@@ -72,6 +72,10 @@ func (ProfileStub) GetById(_ context.Context, req *profilev1.GetByIdRequest) (*p
 	if id == "" || strings.Contains(id, "missing") {
 		return nil, connect.NewError(connect.CodeNotFound, "profile not found")
 	}
+	if strings.Contains(id, "nocontacts") {
+		// A profile with no contacts at all (e.g. a person reached only through chat).
+		return &profilev1.GetByIdResponse{Data: &profilev1.ProfileObject{Id: id, Type: profilev1.ProfileType_PERSON}}, nil
+	}
 	return &profilev1.GetByIdResponse{Data: profileFor(id, "contact-of-"+id)}, nil
 }
 
