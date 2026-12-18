@@ -1,0 +1,38 @@
+# Chat integration
+
+Makes Stawi chat a notification channel.
+
+```
+Send RPC ──► route (type chat, tx) ──► TX_QUEUE_URI ──► this service
+                                         CreateRoom(BOT, [profile]) ─► SendEvent(TEXT, deterministic id) ─► StatusUpdate
+person writes in the bot room ──► chat RoomEventPublishedFact ──► INBOUND_QUEUE_URI ──► this service
+                                         TEXT only ─► Receive(type=chat, route_id=RX_ROUTE_ID) ─► consuming service
+```
+
+Outbound: the bot room is the service's private room with one person; chat resolves or
+creates it, and the id is cached (LRU, `ROOM_CACHE_SIZE`). The chat event id is derived
+from the notification id, so a redelivered notification never posts twice.
+
+## Configuration
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CHAT_SERVICE_URI` | `127.0.0.1:7005` | Stawi chat service |
+| `CHAT_HTTP_TIMEOUT` | `10s` | Timeout of the chat client |
+| `NOTIFICATION_SERVICE_URI` | `127.0.0.1:7005` | Notification service (status updates, inbound) |
+| `TX_ROUTE_ID` | required | Send route served, e.g. `overdo-chat` |
+| `TX_QUEUE_URI` | required | The route's queue |
+| `RX_ROUTE_ID` | required | Receive route for replies, e.g. `overdo-in` |
+| `INBOUND_QUEUE_URI` | required | Subject chat publishes bot-room messages to |
+| `BOT_ROOM_NAME` | `Overdo` | Name of the private room |
+| `ROOM_CACHE_SIZE` | `100000` | Profile to room id cache size |
+
+`mem://` queues are refused when `SERVICE_ENVIRONMENT` is `staging` or `production`.
+
+## Permissions
+
+The integration's service account needs `notification_send` (inbound `Receive`) and
+`notification_status_update` (`StatusUpdate`) on the notification service, and the right
+to create bot rooms and send events in chat. Notification ids on inbound messages are
+valid xids derived from the chat event id, because the notification service
+deduplicates a repeated id only when it is a valid xid.

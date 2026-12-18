@@ -1,0 +1,67 @@
+package config_test
+
+import (
+	"testing"
+
+	"github.com/antinvestor/service-notification/apps/integrations/chat/config"
+	"github.com/stretchr/testify/require"
+)
+
+func validConfig() config.ChatConfig {
+	cfg := config.ChatConfig{
+		ChatServiceURI:         "chat.stawi:80",
+		NotificationServiceURI: "notification:80",
+		TxRouteID:              "overdo-chat",
+		TxQueueURI:             "nats://nats/tx",
+		RxRouteID:              "overdo-in",
+		InboundQueueURI:        "nats://nats/in",
+		BotRoomName:            "Overdo",
+		RoomCacheSize:          100000,
+	}
+	return cfg
+}
+
+func TestConfigValidation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		mutate  func(*config.ChatConfig)
+		wantErr string
+	}{
+		{name: "valid", mutate: func(*config.ChatConfig) {}},
+		{name: "mem allowed in dev", mutate: func(c *config.ChatConfig) {
+			c.ServiceEnvironment = "development"
+			c.TxQueueURI, c.InboundQueueURI = "mem://tx", "mem://in"
+		}},
+		{name: "missing chat uri", mutate: func(c *config.ChatConfig) { c.ChatServiceURI = "" }, wantErr: "CHAT_SERVICE_URI"},
+		{name: "missing notification uri", mutate: func(c *config.ChatConfig) { c.NotificationServiceURI = "" }, wantErr: "NOTIFICATION_SERVICE_URI"},
+		{name: "missing tx route", mutate: func(c *config.ChatConfig) { c.TxRouteID = "" }, wantErr: "TX_ROUTE_ID"},
+		{name: "missing tx queue", mutate: func(c *config.ChatConfig) { c.TxQueueURI = "" }, wantErr: "TX_QUEUE_URI"},
+		{name: "missing rx route", mutate: func(c *config.ChatConfig) { c.RxRouteID = "" }, wantErr: "RX_ROUTE_ID"},
+		{name: "missing inbound queue", mutate: func(c *config.ChatConfig) { c.InboundQueueURI = "" }, wantErr: "INBOUND_QUEUE_URI"},
+		{name: "missing room name", mutate: func(c *config.ChatConfig) { c.BotRoomName = "" }, wantErr: "BOT_ROOM_NAME"},
+		{name: "bad cache size", mutate: func(c *config.ChatConfig) { c.RoomCacheSize = 0 }, wantErr: "ROOM_CACHE_SIZE"},
+		{name: "mem tx queue in production", mutate: func(c *config.ChatConfig) {
+			c.ServiceEnvironment = "production"
+			c.TxQueueURI = "mem://tx"
+		}, wantErr: "TX_QUEUE_URI"},
+		{name: "mem inbound queue in staging", mutate: func(c *config.ChatConfig) {
+			c.ServiceEnvironment = "staging"
+			c.InboundQueueURI = "mem://in"
+		}, wantErr: "INBOUND_QUEUE_URI"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := validConfig()
+			tc.mutate(&cfg)
+			err := cfg.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
