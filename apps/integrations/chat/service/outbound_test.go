@@ -274,3 +274,35 @@ func TestCreateRoomInvalidArgumentIsPermanent(t *testing.T) {
 	statuses, _ := notif.snapshot()
 	require.Equal(t, commonv1.STATUS_FAILED, statuses[0].GetStatus())
 }
+
+func TestRPCPermissionDeniedOnSendIsTransient(t *testing.T) {
+	t.Parallel()
+	for _, code := range []connect.Code{connect.CodePermissionDenied, connect.CodeUnauthenticated} {
+		chat, notif := newFakeChat(), &fakeNotification{}
+		chat.sendErrs = []error{connect.NewError(code, "grant lost")}
+		out := newOutbound(t, chat, notif)
+
+		require.Error(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "hi")), code.String())
+		statuses, _ := notif.snapshot()
+		require.Len(t, statuses, 1)
+		require.Equal(t, commonv1.STATUS_UNKNOWN, statuses[0].GetStatus())
+	}
+}
+
+func TestSecondResolveNotFoundIsPermanent(t *testing.T) {
+	t.Parallel()
+	chat, notif := newFakeChat(), &fakeNotification{}
+	chat.roomFor = func(profileID string, call int) (string, error) {
+		if call == 1 {
+			return "old-" + profileID, nil
+		}
+		return "", connect.NewError(connect.CodeNotFound, "profile gone")
+	}
+	out := newOutbound(t, chat, notif)
+	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, "n1", "p1", "a")))
+
+	setAckErrs(chat, connect.NewError(connect.CodePermissionDenied, "no such room"))
+	require.NoError(t, out.Handle(context.Background(), nil, payloadOf(t, "n2", "p1", "b")))
+	statuses, _ := notif.snapshot()
+	require.Equal(t, commonv1.STATUS_FAILED, statuses[len(statuses)-1].GetStatus())
+}

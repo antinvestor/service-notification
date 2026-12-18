@@ -119,33 +119,59 @@ func (o *Outbound) Handle(ctx context.Context, _ map[string]string, payload []by
 func (o *Outbound) deliver(ctx context.Context, n *notificationv1.Notification, profileID string) (bool, error) {
 	roomID, err := o.rooms.Resolve(ctx, profileID)
 	if err != nil {
-		switch connect.CodeOf(err) {
-		case connect.CodePermissionDenied, connect.CodeUnauthenticated:
-			// This service is not allowed to open rooms: an operator problem, never the
-			// person's, so the message waits for the fix instead of being dropped.
-			util.Log(ctx).WithError(err).Error("chat refused this service's credentials resolving a bot room")
-			return false, err
-		case connect.CodeNotFound, connect.CodeInvalidArgument:
-			return true, err
-		default:
-			return false, err
-		}
+		return resolveRefused(ctx, err), err
 	}
 
 	err = o.send(ctx, roomID, n)
-	if code := connect.CodeOf(err); code == connect.CodeNotFound || code == connect.CodePermissionDenied {
-		// Chat answers a room that is gone as not found or permission denied. Ask for
-		// the room once more and resend under the same event id.
+	if staleRoom(err) {
+		// Chat answers a room that is gone as not found, or as permission denied in the
+		// event's ack. Ask for the room once more and resend under the same event id.
 		o.rooms.Evict(profileID)
 		if roomID, err = o.rooms.Resolve(ctx, profileID); err != nil {
-			return false, err
+			return resolveRefused(ctx, err), err
 		}
 		err = o.send(ctx, roomID, n)
 	}
 	if err != nil {
-		return sendRefused(err), err
+		return sendRefused(ctx, err), err
 	}
 	return false, nil
+}
+
+// resolveRefused reports whether a failure to resolve the room is final. Chat refusing
+// this service's credentials is an operator problem, never the person's, so the
+// message waits for the fix instead of being dropped.
+func resolveRefused(ctx context.Context, err error) bool {
+	switch connect.CodeOf(err) {
+	case connect.CodePermissionDenied, connect.CodeUnauthenticated:
+		util.Log(ctx).WithError(err).Error("chat refused this service's credentials resolving a bot room")
+		return false
+	case connect.CodeNotFound, connect.CodeInvalidArgument:
+		return true
+	default:
+		return false
+	}
+}
+
+// ackError is a refusal chat reported in an event's ack, as opposed to the call failing.
+type ackError struct{ err error }
+
+func (e *ackError) Error() string { return "chat refused event: " + e.err.Error() }
+func (e *ackError) Unwrap() error { return e.err }
+
+func staleRoom(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch connect.CodeOf(err) {
+	case connect.CodeNotFound:
+		return true
+	case connect.CodePermissionDenied:
+		var ack *ackError
+		return errors.As(err, &ack)
+	default:
+		return false
+	}
 }
 
 func (o *Outbound) send(ctx context.Context, roomID string, n *notificationv1.Notification) error {
@@ -169,7 +195,7 @@ func (o *Outbound) send(ctx context.Context, roomID string, n *notificationv1.No
 			continue
 		}
 		if detail := ack.GetError(); detail != nil {
-			return fmt.Errorf("chat refused event: %w", connect.NewError(connect.Code(uint32(detail.GetCode())), detail.GetMessage()))
+			return &ackError{err: connect.NewError(connect.Code(uint32(detail.GetCode())), detail.GetMessage())}
 		}
 		return nil
 	}
@@ -177,11 +203,24 @@ func (o *Outbound) send(ctx context.Context, roomID string, n *notificationv1.No
 }
 
 // sendRefused reports whether chat's refusal of an event is final: the text or the
-// target is wrong (a text over chat's limit is InvalidArgument), not chat unwell.
-func sendRefused(err error) bool {
+// target is wrong (a text over chat's limit is InvalidArgument), not chat unwell. A
+// call-level PermissionDenied or Unauthenticated means this service lost its grant, which
+// an operator fixes, so it is logged and retried; only an ack-level refusal is final.
+func sendRefused(ctx context.Context, err error) bool {
+	var ack *ackError
+	acked := errors.As(err, &ack)
 	switch connect.CodeOf(err) {
-	case connect.CodeNotFound, connect.CodeInvalidArgument, connect.CodePermissionDenied:
+	case connect.CodeNotFound, connect.CodeInvalidArgument:
 		return true
+	case connect.CodePermissionDenied:
+		if acked {
+			return true
+		}
+		util.Log(ctx).WithError(err).Error("chat refused this service's credentials sending an event")
+		return false
+	case connect.CodeUnauthenticated:
+		util.Log(ctx).WithError(err).Error("chat did not authenticate this service sending an event")
+		return false
 	default:
 		return false
 	}
