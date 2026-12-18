@@ -31,6 +31,9 @@ func Migrate(ctx context.Context, dbManager datastore.Manager, migrationPath str
 	if err := finishRoutingMarkers(ctx, dbPool); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
+	if err := finishRetentionIndexes(ctx, dbPool); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
 	return nil
 }
 

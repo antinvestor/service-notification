@@ -62,6 +62,8 @@ github.com/Microsoft/go-winio v0.6.4 h1:kJF2pamtYCWXf0xAT8sAkwKC0pMl2HYBrRPHAqyU
 github.com/Microsoft/go-winio v0.6.4/go.mod h1:1xl5JXG4ze/m74GH6Dc4Mwxfc3VL5siRVQjIAlHH07U=
 github.com/antinvestor/common/v3 v3.2.0 h1:BN0WMzyxKx8DSxQmhH5q8Ee91oXeKvTRtpI1MoSEv9A=
 github.com/antinvestor/common/v3 v3.2.0/go.mod h1:YmeYmQGJET2/eKVR57jCHyRRKXy4GdiiHu7XC3tlPJ8=
+github.com/antinvestor/service-trustage v0.6.5 h1:sZ+gojfVGQat7CWju3i5ZuOK/5gbZnpMV8SzJ8xfDBk=
+github.com/antinvestor/service-trustage v0.6.5/go.mod h1:b8oEFyoNDA1JUvLUulbvqrqCGm9GdI5faJaftIJ5v84=
 github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op h1:TfLnk/It42eZEgaWL/e+xBKBAhX9ru4mRn2+0Xeukmc=
 github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op/go.mod h1:FQyySiasQQM8735Ddel3MRojmy4dA1IqCeyJ5jmPMbI=
 github.com/antlr4-go/antlr/v4 v4.13.1 h1:SqQKkuVZ+zWkMMNkjy5FZe5mr5WURWnlpmOuzYWrPrQ=

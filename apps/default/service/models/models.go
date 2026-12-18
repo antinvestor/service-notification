@@ -464,6 +464,9 @@ type Route struct {
 	RouteType   string `gorm:"type:varchar(10)"`
 	Mode        string `gorm:"type:varchar(10)"`
 	Uri         string `gorm:"type:varchar(255)"`
+	// Ephemeral marks a route whose notifications are conversation traffic, not records:
+	// the retention job deletes them (and their statuses) once they are old enough.
+	Ephemeral bool `gorm:"not null;default:false"`
 }
 
 // StatusExtraFallbackChannel is the status extra key an integration sets, together with
