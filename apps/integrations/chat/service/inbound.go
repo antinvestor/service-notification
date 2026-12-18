@@ -80,8 +80,13 @@ func (i *Inbound) Handle(ctx context.Context, _ map[string]string, payload []byt
 		return nil
 	}
 
+	id, err := inboundNotificationID(fact.EventID)
+	if err != nil {
+		log.WithError(err).Error("chat event id is not an xid, dropping the message")
+		return nil
+	}
 	notification := &notificationv1.Notification{
-		Id:      deterministicXID("chat-inbound", fact.EventID),
+		Id:      id,
 		Source:  &commonv1.ContactLink{ProfileId: fact.ProfileID},
 		Type:    channelChat,
 		Data:    text,

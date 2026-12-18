@@ -42,12 +42,12 @@ func TestTextFactBecomesInboundNotification(t *testing.T) {
 	notif := &fakeNotification{}
 	in := NewInbound(notif.client(t), rxRoute)
 
-	require.NoError(t, in.Handle(context.Background(), nil, factJSON(t, "ev1", "p1", textPayload("done with the report"))))
+	require.NoError(t, in.Handle(context.Background(), nil, factJSON(t, ev1, "p1", textPayload("done with the report"))))
 
 	_, received := notif.snapshot()
 	require.Len(t, received, 1)
 	n := received[0]
-	require.Equal(t, deterministicXID("chat-inbound", "ev1"), n.GetId())
+	require.Equal(t, mustInboundID(t, ev1), n.GetId())
 	_, err := xid.FromString(n.GetId())
 	require.NoError(t, err, "the notification service deduplicates only valid xids")
 	require.Equal(t, "p1", n.GetSource().GetProfileId())
@@ -62,10 +62,10 @@ func TestNonTextIsIgnored(t *testing.T) {
 	in := NewInbound(notif.client(t), rxRoute)
 
 	reaction := &chatv1.Payload{Type: chatv1.PayloadType_PAYLOAD_TYPE_REACTION}
-	require.NoError(t, in.Handle(context.Background(), nil, factJSON(t, "ev1", "p1", reaction)))
+	require.NoError(t, in.Handle(context.Background(), nil, factJSON(t, ev1, "p1", reaction)))
 	require.NoError(t, in.Handle(context.Background(), nil, []byte("not json")))
-	require.NoError(t, in.Handle(context.Background(), nil, factJSON(t, "ev2", "", textPayload("no sender"))))
-	require.NoError(t, in.Handle(context.Background(), nil, factJSON(t, "ev3", "p1", textPayload(""))))
+	require.NoError(t, in.Handle(context.Background(), nil, factJSON(t, ev2, "", textPayload("no sender"))))
+	require.NoError(t, in.Handle(context.Background(), nil, factJSON(t, ev3, "p1", textPayload(""))))
 
 	_, received := notif.snapshot()
 	require.Empty(t, received)
@@ -76,7 +76,7 @@ func TestReceiveErrorRedelivers(t *testing.T) {
 	notif := &fakeNotification{receiveErr: connect.NewError(connect.CodeUnavailable, "notification down")}
 	in := NewInbound(notif.client(t), rxRoute)
 
-	fact := factJSON(t, "ev1", "p1", textPayload("hello"))
+	fact := factJSON(t, ev1, "p1", textPayload("hello"))
 	require.Error(t, in.Handle(context.Background(), nil, fact))
 
 	notif.mu.Lock()
@@ -86,7 +86,7 @@ func TestReceiveErrorRedelivers(t *testing.T) {
 
 	_, received := notif.snapshot()
 	require.Len(t, received, 1)
-	require.Equal(t, deterministicXID("chat-inbound", "ev1"), received[0].GetId())
+	require.Equal(t, mustInboundID(t, ev1), received[0].GetId())
 }
 
 func TestNonMessageTextFactIsIgnored(t *testing.T) {
@@ -94,7 +94,7 @@ func TestNonMessageTextFactIsIgnored(t *testing.T) {
 	notif := &fakeNotification{}
 	in := NewInbound(notif.client(t), rxRoute)
 
-	raw := factJSON(t, "ev1", "p1", textPayload("edit"))
+	raw := factJSON(t, ev1, "p1", textPayload("edit"))
 	var fact map[string]any
 	require.NoError(t, json.Unmarshal(raw, &fact))
 	fact["room_event_type"] = "ROOM_EVENT_TYPE_EVENT"

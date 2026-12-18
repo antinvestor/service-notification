@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -18,41 +17,6 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 )
-
-const xidAlphabet = "0123456789abcdefghijklmnopqrstuv"
-
-// xidFrom derives a chat event id (an xid: 12 bytes as 20 base32hex characters) from a
-// notification id. The same notification always yields the same event id, and chat
-// treats a send with an id it already holds as the same event, so redelivery cannot
-// post twice.
-func xidFrom(notificationID string) string {
-	return deterministicXID("overdo-chat", notificationID)
-}
-
-// deterministicXID hashes a namespaced key into a valid xid.
-func deterministicXID(namespace, key string) string {
-	sum := sha256.Sum256([]byte(namespace + ":" + key))
-	raw := sum[:12]
-
-	// xid encoding: 12 bytes -> 20 characters of 5 bits each (the last carries 4).
-	out := make([]byte, 20)
-	var bits uint
-	var acc uint32
-	idx := 0
-	for _, b := range raw {
-		acc = acc<<8 | uint32(b)
-		bits += 8
-		for bits >= 5 && idx < len(out) {
-			bits -= 5
-			out[idx] = xidAlphabet[(acc>>bits)&0x1f]
-			idx++
-		}
-	}
-	if idx < len(out) {
-		out[idx] = xidAlphabet[(acc<<(5-bits))&0x1f]
-	}
-	return string(out)
-}
 
 // Outbound posts notifications on the chat route into the recipient's bot room.
 type Outbound struct {
@@ -175,7 +139,10 @@ func staleRoom(err error) bool {
 }
 
 func (o *Outbound) send(ctx context.Context, roomID string, n *notificationv1.Notification) error {
-	eventID := xidFrom(n.GetId())
+	eventID, err := eventIDFor(n.GetId(), n.GetParentId())
+	if err != nil {
+		return &ackError{err: connect.NewError(connect.CodeInvalidArgument, err.Error())}
+	}
 	resp, err := o.chat.SendEvent(ctx, &chatv1.SendEventRequest{Event: []*chatv1.RoomEvent{{
 		Id:     eventID,
 		RoomId: roomID,

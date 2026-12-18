@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"crypto/rand"
 	"testing"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	internaltests "github.com/antinvestor/service-notification/pkg/tests"
 	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/frametests/definition"
+	"github.com/rs/xid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
@@ -135,5 +137,33 @@ func (s *RetentionSuite) TestRetentionIndexesExist() {
 			require.NoError(t, err)
 			require.True(t, exists && valid, name)
 		}
+	})
+}
+
+// created_at comes from the id a row is created with (Frame derives it), so an id whose
+// time is the message's own keeps a fresh inbound message out of the purge, and an id
+// minted for an old one lets it go. The id's remaining bytes do not matter.
+func (s *RetentionSuite) TestCreatedAtComesFromTheIDTime() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, dbPool := migratedPool(t, dep)
+		f := &retentionFixture{ctx: ctx, db: dbPool, t: t, repo: NewRetentionRepository(dbPool)}
+		ephemeral := f.route("ephemeral-chat", true)
+
+		create := func(at time.Time) string {
+			id := xid.NewWithTime(at)
+			_, err := rand.Read(id[4:]) // the part an integration derives by hashing
+			require.NoError(t, err)
+			n := &models.Notification{RouteID: ephemeral, Message: "hi"}
+			n.ID = id.String()
+			n.TenantID, n.PartitionID = retentionTenant, retentionPartition
+			require.NoError(t, dbPool.DB(ctx, false).Create(n).Error)
+			return n.ID
+		}
+		fresh, old := create(time.Now()), create(time.Now().Add(-40*day))
+
+		_, err := f.repo.PurgeEphemeral(ctx, time.Now().Add(-cutoff), 5000)
+		require.NoError(t, err)
+		require.True(t, f.exists("notifications", "id", fresh), "a fresh message survives")
+		require.False(t, f.exists("notifications", "id", old), "an old one is purged")
 	})
 }
