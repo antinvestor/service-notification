@@ -154,7 +154,7 @@ func (c *Client) Send(ctx context.Context, headers map[string]string, notificati
 	if err != nil {
 		var sendErr *SendError
 		if errors.As(err, &sendErr) && sendErr.Credential() {
-			c.credentials.Forget(credentials.ConnectionName(headers))
+			c.credentials.Forget(ctx, headers)
 		}
 		return nil, err
 	}

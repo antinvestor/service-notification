@@ -8,9 +8,12 @@ import (
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
+	"buf.build/gen/go/antinvestor/tenancy/connectrpc/go/v2/tenancy/v1/tenancyv1connect"
+	tenancyv1 "buf.build/gen/go/antinvestor/tenancy/protocolbuffers/go/tenancy/v1"
 	aconfig "github.com/antinvestor/service-notification/apps/default/config"
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
+	"github.com/antinvestor/service-notification/pkg/constants"
 	internaltests "github.com/antinvestor/service-notification/pkg/tests"
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/config"
@@ -37,6 +40,7 @@ type routeEnv struct {
 	qMan          queue.Manager
 	notifications repository.NotificationRepository
 	languages     repository.LanguageRepository
+	statuses      repository.NotificationStatusRepository
 	routes        repository.RouteRepository
 }
 
@@ -66,6 +70,7 @@ func (s *RoutePublishSuite) createEnv(t *testing.T, depOpts *definition.Dependen
 		qMan:          svc.QueueManager(),
 		notifications: repository.NewNotificationRepository(ctx, dbPool, svc.WorkManager()),
 		languages:     repository.NewLanguageRepository(ctx, dbPool, svc.WorkManager()),
+		statuses:      repository.NewNotificationStatusRepository(ctx, dbPool, svc.WorkManager()),
 		routes:        repository.NewRouteRepository(ctx, dbPool, svc.WorkManager()),
 	}
 }
@@ -234,5 +239,90 @@ func (s *RoutePublishSuite) Test_InQueueDoesNotRepublishAfterStatusEmitFailure()
 		id := n.GetID()
 		require.NoError(t, handler.Execute(ctx, &id), "the publish happened; nothing to redeliver")
 		require.Eventually(t, func() bool { return sink.count() == 1 }, 5*time.Second, 50*time.Millisecond)
+	})
+}
+
+// partitionsStub answers GetPartition with a partition that has no properties.
+type partitionsStub struct {
+	tenancyv1connect.TenancyServiceClient
+}
+
+func (partitionsStub) GetPartition(_ context.Context, req *tenancyv1.GetPartitionRequest) (*tenancyv1.GetPartitionResponse, error) {
+	return &tenancyv1.GetPartitionResponse{Data: &tenancyv1.PartitionObject{Id: req.GetId()}}, nil
+}
+
+// headerSink hands over the headers of each message it receives.
+type headerSink chan map[string]string
+
+func (c headerSink) Handle(_ context.Context, headers map[string]string, _ []byte) error {
+	c <- headers
+	return nil
+}
+
+// An outbound message names the partition that owns its route, as stored on the route,
+// next to the notification's own: they differ for a sign-in code on the platform's
+// number. The message still goes out when the route cannot be read.
+func (s *RoutePublishSuite) Test_OutQueueNamesRouteOwner() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, env := s.createEnv(t, dep)
+
+		tests := []struct {
+			name                       string
+			routeTenant, routePart     string
+			routes                     func(repository.RouteRepository) repository.RouteRepository
+			wantRouteTenant, wantRoute string
+		}{
+			{name: "the notification's own route", routeTenant: seededTenantID, routePart: seededPartitionID,
+				wantRouteTenant: seededTenantID, wantRoute: seededPartitionID},
+			{name: "the platform's route", routeTenant: "platform-tenant", routePart: "platform-partition",
+				wantRouteTenant: "platform-tenant", wantRoute: "platform-partition"},
+			{name: "route unreadable", routeTenant: "platform-tenant", routePart: "platform-partition",
+				routes: func(r repository.RouteRepository) repository.RouteRepository { return failingRoutes{r} }},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				topic := "mem://out-sink-" + util.RandomAlphaNumericString(8)
+				route := &models.Route{Name: "wa", Mode: models.RouteModeTransmit, RouteType: models.RouteTypeWhatsAppForm, Uri: topic}
+				route.GenID(ctx)
+				route.TenantID, route.PartitionID = tt.routeTenant, tt.routePart
+				require.NoError(t, env.routes.Create(repository.SystemScope(ctx, "test"), route))
+				sink := make(headerSink, 1)
+				// The route's publisher is already registered, as after its first send.
+				require.NoError(t, env.qMan.AddPublisher(ctx, route.ID, topic))
+				require.NoError(t, env.qMan.AddSubscriber(ctx, "sink-"+route.ID, topic, sink))
+
+				languages, err := env.languages.GetAllBy(ctx, nil, 0, 1)
+				require.NoError(t, err)
+				require.NotEmpty(t, languages)
+				status := &models.NotificationStatus{}
+				status.GenID(ctx)
+				n := &models.Notification{RouteID: route.ID, RecipientContactID: "c-1", Message: "Code 1234",
+					LanguageID: languages[0].GetID(), StatusID: status.GetID(), OutBound: true}
+				n.GenID(ctx)
+				n.TenantID, n.PartitionID = seededTenantID, seededPartitionID
+				status.NotificationID = n.GetID()
+				require.NoError(t, env.statuses.Create(ctx, status))
+				require.NoError(t, env.notifications.Create(ctx, n))
+
+				routes := env.routes
+				if tt.routes != nil {
+					routes = tt.routes(routes)
+				}
+				handler := NewNotificationOutQueue(ctx, env.qMan, &recordingEvents{}, nil, partitionsStub{},
+					env.notifications, env.statuses, env.languages, nil, nil, routes)
+				id := n.GetID()
+				require.NoError(t, handler.Execute(ctx, &id))
+
+				select {
+				case headers := <-sink:
+					require.Equal(t, seededTenantID, headers[constants.TenantIDHeaderName])
+					require.Equal(t, seededPartitionID, headers[constants.PartitionIDHeaderName])
+					require.Equal(t, tt.wantRouteTenant, headers[constants.RouteTenantIDHeaderName])
+					require.Equal(t, tt.wantRoute, headers[constants.RoutePartitionIDHeaderName])
+				case <-time.After(5 * time.Second):
+					t.Fatal("the message never reached the route's queue")
+				}
+			})
+		}
 	})
 }
