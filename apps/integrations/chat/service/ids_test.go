@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"testing"
 	"time"
 
@@ -22,9 +23,11 @@ var (
 	nid2 = xid.NewWithTime(base.Add(time.Second)).String() // same second, later counter
 )
 
+var testSecret = []byte("test-secret-test-secret-test-secret!")
+
 func mustEventID(t *testing.T, notificationID, parentID string) string {
 	t.Helper()
-	id, err := eventIDFor(notificationID, parentID)
+	id, err := EventIDFor(testSecret, notificationID, parentID)
 	require.NoError(t, err)
 	return id
 }
@@ -132,4 +135,23 @@ func TestIDsSurviveExtremeDatesAndDoNotWrap(t *testing.T) {
 	reply := mustEventID(t, nid1, parent)
 	require.GreaterOrEqual(t, reply[:6], parent[:6], "no wrap to an earlier time")
 	require.Equal(t, timeOf(t, parent), timeOf(t, reply))
+}
+
+// The tail is keyed: without the secret a guessed notification id cannot be turned into
+// the chat event id it will get.
+func TestEventIDIsKeyed(t *testing.T) {
+	t.Parallel()
+	same, err := EventIDFor([]byte("test-secret-test-secret-test-secret!"), nid1, "")
+	require.NoError(t, err)
+	require.Equal(t, mustEventID(t, nid1, ""), same, "same secret, same id")
+
+	other, err := EventIDFor([]byte("another-secret-another-secret-xxxx"), nid1, "")
+	require.NoError(t, err)
+	require.NotEqual(t, mustEventID(t, nid1, ""), other, "a different secret gives a different id")
+	require.Equal(t, timeOf(t, mustEventID(t, nid1, "")), timeOf(t, other), "the time prefix is not keyed")
+
+	unkeyed := sha256.Sum256([]byte("chat-reply:" + nid1))
+	got, err := xid.FromString(mustEventID(t, nid1, ""))
+	require.NoError(t, err)
+	require.NotEqual(t, unkeyed[:8], got[4:], "not the plain hash a guesser could compute")
 }

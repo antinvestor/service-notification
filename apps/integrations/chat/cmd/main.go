@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
@@ -50,7 +51,7 @@ func main() {
 	}
 
 	rooms := service.NewRoomResolver(chatCli, cfg.BotRoomName, cfg.RoomCacheSize)
-	outbound := service.NewOutbound(rooms, chatCli, notificationCli)
+	outbound := service.NewOutbound(rooms, chatCli, notificationCli, []byte(strings.TrimSpace(cfg.EventIDSecret)))
 	inbound := service.NewInbound(notificationCli, cfg.RxRouteID)
 
 	svc.Init(ctx,

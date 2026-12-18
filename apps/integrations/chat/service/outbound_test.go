@@ -17,7 +17,7 @@ const roomName = "Overdo"
 func newOutbound(t *testing.T, chat *fakeChat, notif *fakeNotification) *Outbound {
 	t.Helper()
 	cli := chat.client(t)
-	return NewOutbound(NewRoomResolver(cli, roomName, 100), cli, notif.client(t))
+	return NewOutbound(NewRoomResolver(cli, roomName, 100), cli, notif.client(t), testSecret)
 }
 
 func payloadOf(t *testing.T, id, profileID, text string) []byte {

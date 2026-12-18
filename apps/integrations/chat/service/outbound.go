@@ -23,6 +23,7 @@ type Outbound struct {
 	rooms  *RoomResolver
 	chat   chatv1connect.ChatServiceClient
 	notify notificationv1connect.NotificationServiceClient
+	secret []byte // keys the chat event ids of replies
 }
 
 // NewOutbound returns the subscriber worker for the chat route's queue.
@@ -30,8 +31,9 @@ func NewOutbound(
 	rooms *RoomResolver,
 	chat chatv1connect.ChatServiceClient,
 	notify notificationv1connect.NotificationServiceClient,
+	eventIDSecret []byte,
 ) *Outbound {
-	return &Outbound{rooms: rooms, chat: chat, notify: notify}
+	return &Outbound{rooms: rooms, chat: chat, notify: notify, secret: eventIDSecret}
 }
 
 var _ queue.SubscribeWorker = (*Outbound)(nil)
@@ -139,7 +141,7 @@ func staleRoom(err error) bool {
 }
 
 func (o *Outbound) send(ctx context.Context, roomID string, n *notificationv1.Notification) error {
-	eventID, err := eventIDFor(n.GetId(), n.GetParentId())
+	eventID, err := EventIDFor(o.secret, n.GetId(), n.GetParentId())
 	if err != nil {
 		return &ackError{err: connect.NewError(connect.CodeInvalidArgument, err.Error())}
 	}

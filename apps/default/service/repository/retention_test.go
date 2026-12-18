@@ -91,6 +91,7 @@ func (s *RetentionSuite) TestEphemeralRouteRetention() {
 
 		result, err := f.repo.PurgeEphemeral(ctx, time.Now().Add(-cutoff), 5000)
 		require.NoError(t, err)
+		require.Equal(t, 3, result.Selected)
 		require.Equal(t, 3, result.Notifications)
 		require.Equal(t, 3, result.Statuses)
 
@@ -105,6 +106,7 @@ func (s *RetentionSuite) TestEphemeralRouteRetention() {
 
 		again, err := f.repo.PurgeEphemeral(ctx, time.Now().Add(-cutoff), 5000)
 		require.NoError(t, err)
+		require.Zero(t, again.Selected, "a second run selects nothing")
 		require.Zero(t, again.Notifications, "a second run finds nothing")
 	})
 }
@@ -118,17 +120,19 @@ func (s *RetentionSuite) TestEphemeralRetentionIsBounded() {
 			f.notification(ephemeral, 40*day, 4)
 		}
 
-		var total []int
+		var total, selected []int
 		for i := 0; i < 4; i++ {
 			result, err := f.repo.PurgeEphemeral(ctx, time.Now().Add(-cutoff), 2)
 			require.NoError(t, err)
 			total = append(total, result.Notifications)
+			selected = append(selected, result.Selected)
 		}
 		require.Equal(t, []int{2, 2, 1, 0}, total)
+		require.Equal(t, []int{2, 2, 1, 0}, selected)
 	})
 }
 
-// The retention queries are served by an index on (route_id, created_at).
+// The retention queries are served by an index on (route_id, received_at).
 func (s *RetentionSuite) TestRetentionIndexesExist() {
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
 		ctx, dbPool := migratedPool(t, dep)

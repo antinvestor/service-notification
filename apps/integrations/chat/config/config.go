@@ -10,7 +10,11 @@ import (
 	"github.com/pitabwire/frame/v3/config"
 )
 
-const memScheme = "mem://"
+const (
+	memScheme = "mem://"
+	// MinEventIDSecretBytes is the shortest CHAT_EVENT_ID_SECRET accepted, after trimming.
+	MinEventIDSecretBytes = 32
+)
 
 // ChatConfig configures the chat integration: outbound notifications on one chat route
 // are posted into the person's private bot room, and the person's replies in that room
@@ -32,6 +36,10 @@ type ChatConfig struct {
 	InboundQueueName string `envDefault:"notifications.chat.inbound" env:"INBOUND_QUEUE_NAME"`
 	// InboundQueueURI is the subject chat publishes bot-room messages to.
 	InboundQueueURI string `envDefault:"" env:"INBOUND_QUEUE_URI"`
+
+	// EventIDSecret keys the chat event ids of replies (HMAC). It must be the same on
+	// every replica and is never logged.
+	EventIDSecret string `envDefault:"" env:"CHAT_EVENT_ID_SECRET" json:"-"`
 
 	// BotRoomName names the private room opened with each person.
 	BotRoomName string `envDefault:"Overdo" env:"BOT_ROOM_NAME"`
@@ -55,6 +63,9 @@ func (c *ChatConfig) Validate() error {
 		if strings.TrimSpace(r.value) == "" {
 			errs = append(errs, fmt.Errorf("%s is required", r.env))
 		}
+	}
+	if len(strings.TrimSpace(c.EventIDSecret)) < MinEventIDSecretBytes {
+		errs = append(errs, fmt.Errorf("CHAT_EVENT_ID_SECRET is required and must be at least %d bytes", MinEventIDSecretBytes))
 	}
 	if c.RoomCacheSize <= 0 {
 		errs = append(errs, errors.New("ROOM_CACHE_SIZE must be positive"))

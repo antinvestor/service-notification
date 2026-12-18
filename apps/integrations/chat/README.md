@@ -11,7 +11,13 @@ person writes in the bot room ──► chat RoomEventPublishedFact ──► IN
 
 Outbound: the bot room is the service's private room with one person; chat resolves or
 creates it, and the id is cached (LRU, `ROOM_CACHE_SIZE`). The chat event id is derived
-from the notification id, so a redelivered notification never posts twice.
+from the notification id, so a redelivered notification never posts twice. The tail of that id is an HMAC-SHA256
+under `CHAT_EVENT_ID_SECRET`, so nobody can predict the id a reply will get and post it
+first (chat drops an id it has already seen, in any room).
+
+`CHAT_EVENT_ID_SECRET`: generate with `openssl rand -base64 48`, keep it in the secret
+store, give every replica the same value, never log it. Changing it changes the id of
+every reply, so a reply being redelivered at that moment can be posted twice.
 
 ## Configuration
 
@@ -24,6 +30,7 @@ from the notification id, so a redelivered notification never posts twice.
 | `TX_QUEUE_URI` | required | The route's queue |
 | `RX_ROUTE_ID` | required | Receive route for replies, e.g. `overdo-in` |
 | `INBOUND_QUEUE_URI` | required | Subject chat publishes bot-room messages to |
+| `CHAT_EVENT_ID_SECRET` | required | Key (at least 32 bytes) for the chat event ids of replies; same on every replica |
 | `BOT_ROOM_NAME` | `Overdo` | Name of the private room |
 | `ROOM_CACHE_SIZE` | `100000` | Profile to room id cache size |
 

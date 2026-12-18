@@ -120,7 +120,10 @@ func (s *ChatE2ESuite) Test_ChatSendAndReceive() {
 			require.NoError(t, proto.Unmarshal(txSink.payloads[0], &got))
 			require.Equal(t, "p-nocontacts", got.GetRecipient().GetProfileId())
 			require.Equal(t, "plan your day", got.GetData())
-			require.Equal(t, parentID, got.GetParentId(), "the parent reaches the integration, which orders the reply after it")
+			require.Equal(t, parentID, got.GetParentId(), "the parent reaches the integration")
+			eventID, err := chatservice.EventIDFor([]byte("e2e-secret-e2e-secret-e2e-secret-e2e"), got.GetId(), got.GetParentId())
+			require.NoError(t, err)
+			require.Greater(t, eventID, parentID, "the chat event id the integration derives from the published payload sorts after the parent")
 		})
 
 		t.Run("a chat message is received on the rx route and is not purged", func(t *testing.T) {

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -10,15 +11,12 @@ import (
 )
 
 // An xid is 12 bytes: 4 of big-endian unix seconds, then machine, process and counter.
-// Two things read the time back out of an id, so neither id this service derives may
-// carry a made-up one:
-//   - Frame sets a row's created_at from the id it is created with;
-//   - chat orders and pages a room's history by event id.
-//
-// The id's time is still only as good as its source: chat accepts event ids chosen by
-// the client, so an inbound id (and the created_at Frame derives from it) may be dated
-// anywhere. Nothing that must be trustworthy reads it: retention goes by received_at,
-// which the database writes. The dated id serves ordering and deduplication only.
+// Chat orders and pages a room's history by event id, so the ids this service derives
+// carry a real time. That time is only as good as its source: chat accepts event ids
+// chosen by the client, so an inbound id (and the created_at Frame derives from it) may
+// be dated anywhere. Nothing that must be trustworthy reads it: retention goes by
+// received_at, which the database writes. The dated id serves ordering and
+// deduplication only.
 const (
 	xidTimeBytes = 4
 	xidRawBytes  = 12
@@ -26,7 +24,8 @@ const (
 
 // inboundNotificationID derives the notification id of a message a person wrote in chat.
 // It keeps the time of chat's own event id (when the person wrote it) and fills the rest
-// from a hash of that id, so a redelivery maps to the same notification, which the
+// from a hash of that id (unkeyed on purpose: the sender already knows its input, and
+// only services can create notifications), so a redelivery maps to the same notification, which the
 // notification service deduplicates only when the id is a valid xid.
 func inboundNotificationID(chatEventID string) (string, error) {
 	source, err := xid.FromString(chatEventID)
@@ -41,18 +40,18 @@ func inboundNotificationID(chatEventID string) (string, error) {
 	return id.String(), nil
 }
 
-// eventIDFor derives the chat event id of a reply to the notification. Chat sorts a room
+// EventIDFor derives the chat event id of a reply to the notification. Chat sorts a room
 // by id, so the id carries the notification's time in its first four bytes, lifted so a
 // reply never carries a time before the person's message it answers: the answered message
 // is the notification's parent, an inbound notification whose id carries the message's
 // time (inboundNotificationID), and the reply is placed one second after it. The other
-// eight bytes are a hash of the notification id: the notification id itself is visible
-// to people and partly predictable, and chat's duplicate check is global, so it must
+// eight bytes are an HMAC of the notification id under a secret: the notification id itself
+// is visible to people and partly predictable (so is a plain hash of it), and chat's duplicate check is global, so it must
 // never appear in chat (a guessed id posted first would swallow the reply). Replies made
 // within the same second may therefore sort either way; one message per person is
 // answered at a time, so that is accepted. The id is a pure function of the two ids, so a
 // redelivery sends the same event, which chat treats as already sent.
-func eventIDFor(notificationID, parentID string) (string, error) {
+func EventIDFor(secret []byte, notificationID, parentID string) (string, error) {
 	source, err := xid.FromString(notificationID)
 	if err != nil {
 		return "", fmt.Errorf("notification id %q is not an xid: %w", notificationID, err)
@@ -60,8 +59,9 @@ func eventIDFor(notificationID, parentID string) (string, error) {
 
 	var id xid.ID
 	copy(id[:xidTimeBytes], source[:xidTimeBytes])
-	sum := sha256.Sum256([]byte("chat-reply:" + notificationID))
-	copy(id[xidTimeBytes:], sum[:xidRawBytes-xidTimeBytes])
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("chat-reply:" + notificationID))
+	copy(id[xidTimeBytes:], mac.Sum(nil)[:xidRawBytes-xidTimeBytes])
 	if parent, parentErr := xid.FromString(parentID); parentErr == nil {
 		// One second after the message answered. A parent at the largest time (a client may
 		// date its message there) has no second after it: the sum would wrap to 1970 and
