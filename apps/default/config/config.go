@@ -36,9 +36,13 @@ type NotificationConfig struct {
 	RoutingSweepMaxAge time.Duration `envDefault:"1h" env:"ROUTING_SWEEP_MAX_AGE"`
 	// RetentionAge is how old a notification on an ephemeral route must be to be deleted
 	// by the retention job; RetentionBatch bounds the notifications one run deletes.
-	RetentionAge      time.Duration `envDefault:"720h" env:"EPHEMERAL_RETENTION_AGE"`
-	RetentionBatch    int           `envDefault:"5000" env:"EPHEMERAL_RETENTION_BATCH"`
-	PriorityTemplates []string      `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
+	RetentionAge   time.Duration `envDefault:"720h" env:"EPHEMERAL_RETENTION_AGE"`
+	RetentionBatch int           `envDefault:"5000" env:"EPHEMERAL_RETENTION_BATCH"`
+	// RetentionCallers are the service names (the service_name claim) allowed to run the
+	// retention endpoint. The job deletes across every tenant, so being some service
+	// account is not enough.
+	RetentionCallers  []string `envDefault:"service_trustage" env:"RETENTION_CALLERS" envSeparator:","`
+	PriorityTemplates []string `envDefault:"template.profilev1.contact.verification" env:"PRIORITY_TEMPLATES" envSeparator:","`
 	// PriorityRoutePartitionID, when set, is the partition whose WhatsApp send routes
 	// carry the sign-in codes (PRIORITY_TEMPLATES sent by internal services) of every
 	// partition: the platform's WhatsApp number. Email codes, and everything else, use

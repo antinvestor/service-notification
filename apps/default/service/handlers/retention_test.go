@@ -8,6 +8,7 @@ import (
 
 	"github.com/antinvestor/service-notification/apps/default/service/business"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/pitabwire/frame/v3/security"
 	"github.com/stretchr/testify/require"
 )
@@ -43,14 +44,19 @@ func TestRetentionHandlerAcceptsOnlyServiceCallers(t *testing.T) {
 		{name: "human user", method: http.MethodPost, claims: &security.AuthenticationClaims{}, status: http.StatusForbidden},
 		{name: "internal role without a service identity", method: http.MethodPost,
 			claims: &security.AuthenticationClaims{Roles: []string{security.ConstantSystemInternalRole}}, status: http.StatusForbidden},
-		{name: "service account", method: http.MethodPost, claims: &security.AuthenticationClaims{ServiceName: "service-trustage"}, status: http.StatusOK, runs: 1},
-		{name: "wrong method", method: http.MethodGet, claims: &security.AuthenticationClaims{ServiceName: "service-trustage"}, status: http.StatusMethodNotAllowed},
+		{name: "listed service", method: http.MethodPost, claims: &security.AuthenticationClaims{ServiceName: "service_trustage"}, status: http.StatusOK, runs: 1},
+		{name: "another service", method: http.MethodPost, claims: &security.AuthenticationClaims{ServiceName: "service_profile"}, status: http.StatusForbidden},
+		{name: "another service with the internal role", method: http.MethodPost,
+			claims: &security.AuthenticationClaims{ServiceName: "service_profile", Roles: []string{security.ConstantSystemInternalRole}}, status: http.StatusForbidden},
+		{name: "person naming the service as subject", method: http.MethodPost,
+			claims: &security.AuthenticationClaims{RegisteredClaims: jwt.RegisteredClaims{Subject: "service_trustage"}}, status: http.StatusForbidden},
+		{name: "wrong method", method: http.MethodGet, claims: &security.AuthenticationClaims{ServiceName: "service_trustage"}, status: http.StatusMethodNotAllowed},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			job := &fakeRetention{}
-			rec := call(t, NewRetentionServer(job), tc.method, tc.claims)
+			rec := call(t, NewRetentionServer(job, []string{"service_trustage"}), tc.method, tc.claims)
 			require.Equal(t, tc.status, rec.Code)
 			require.Equal(t, tc.runs, job.runs)
 			if tc.runs > 0 {
@@ -58,4 +64,12 @@ func TestRetentionHandlerAcceptsOnlyServiceCallers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRetentionHandlerWithNoCallersRefusesEveryone(t *testing.T) {
+	t.Parallel()
+	job := &fakeRetention{}
+	rec := call(t, NewRetentionServer(job, []string{" ", ""}), http.MethodPost, &security.AuthenticationClaims{ServiceName: "service_trustage"})
+	require.Equal(t, http.StatusForbidden, rec.Code)
+	require.Zero(t, job.runs)
 }

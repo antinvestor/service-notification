@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pitabwire/frame/v3/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,4 +35,10 @@ func TestValidateRetention(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestRetentionCallersDefaultsToTrustage(t *testing.T) {
+	cfg, err := config.FromEnv[NotificationConfig]()
+	require.NoError(t, err)
+	require.Equal(t, []string{"service_trustage"}, cfg.RetentionCallers)
 }

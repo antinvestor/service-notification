@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/antinvestor/service-notification/apps/default/service/business"
 	"github.com/pitabwire/frame/v3/security"
@@ -19,15 +20,24 @@ type RetentionRunner interface {
 }
 
 // RetentionServer serves POST /internal/retention/run. The job deletes across every
-// tenant, so beyond authentication the caller must be a machine principal: a user token,
-// however privileged inside its own tenant or in the root partition, is refused.
+// tenant, so beyond authentication the caller must be one of the named services: a user
+// token, however privileged inside its own tenant or in the root partition, and any other
+// service account, are refused.
 type RetentionServer struct {
-	job RetentionRunner
+	job     RetentionRunner
+	callers map[string]struct{}
 }
 
-// NewRetentionServer returns the handler for job.
-func NewRetentionServer(job RetentionRunner) *RetentionServer {
-	return &RetentionServer{job: job}
+// NewRetentionServer returns the handler for job, which only the service names in
+// callers (the service_name claim) may run. With none, every caller is refused.
+func NewRetentionServer(job RetentionRunner, callers []string) *RetentionServer {
+	allowed := make(map[string]struct{}, len(callers))
+	for _, name := range callers {
+		if name = strings.TrimSpace(name); name != "" {
+			allowed[name] = struct{}{}
+		}
+	}
+	return &RetentionServer{job: job, callers: allowed}
 }
 
 // ServeHTTP implements http.Handler.
@@ -36,9 +46,9 @@ func (h *RetentionServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !isServiceCaller(r.Context()) {
-		util.Log(r.Context()).Warn("retention: rejected a caller that is not a service principal")
-		http.Error(w, "retention requires a service principal", http.StatusForbidden)
+	if !h.isAllowedCaller(r.Context()) {
+		util.Log(r.Context()).Warn("retention: rejected a caller that is not a retention service")
+		http.Error(w, "retention is restricted to its scheduler", http.StatusForbidden)
 		return
 	}
 	result, err := h.job.Run(r.Context())
@@ -59,13 +69,14 @@ func (h *RetentionServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// isServiceCaller reports whether the claims name a service identity. The internal-system
-// role alone is not enough: a root-partition owner or admin holds it too, and this job
-// deletes across every tenant.
-func isServiceCaller(ctx context.Context) bool {
+// isAllowedCaller reports whether the claims name one of the allowed services. Only the
+// service_name claim counts: the subject and the internal role do not, since a person or
+// another service account can hold either.
+func (h *RetentionServer) isAllowedCaller(ctx context.Context) bool {
 	claims := security.ClaimsFromContext(ctx)
 	if claims == nil {
 		return false
 	}
-	return claims.GetServiceName() != ""
+	_, ok := h.callers[strings.TrimSpace(claims.GetServiceName())]
+	return ok
 }

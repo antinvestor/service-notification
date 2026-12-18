@@ -166,7 +166,7 @@ func main() {
 	// Setup Connect server
 	retention := business.NewRetention(repository.NewRetentionRepository(dbPool),
 		business.WithRetentionAge(cfg.RetentionAge), business.WithRetentionBatch(cfg.RetentionBatch))
-	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness, layoutBusiness, retention)
+	connectHandler := setupConnectServer(ctx, sm, workMan, notificationBusiness, layoutBusiness, retention, cfg.RetentionCallers)
 
 	// Runtime only — permission manifests publish on the setup Job path above.
 	if timingErr := events2.ValidateRoutingTiming(cfg.RoutingClaimTimeout, cfg.RoutingSweepMaxAge); timingErr != nil {
@@ -241,7 +241,7 @@ func setupTenancyClient(
 // setupConnectServer initialises and configures the Connect RPC server.
 func setupConnectServer(ctx context.Context, sm security.Manager, workMan workerpool.Manager,
 	notificationBusiness business.NotificationBusiness, layoutBusiness business.LayoutBusiness,
-	retention handlers.RetentionRunner) http.Handler {
+	retention handlers.RetentionRunner, retentionCallers []string) http.Handler {
 
 	// Create handler with injected dependencies
 	implementation := handlers.NewNotificationServer(workMan, notificationBusiness)
@@ -286,9 +286,9 @@ func setupConnectServer(ctx context.Context, sm security.Manager, workMan worker
 	mux.Handle(handlers.LayoutPathPrefix+"/", layoutAPI)
 
 	// Trustage fires the retention job. It deletes across tenants, so the caller must be
-	// authenticated and the handler admits only service principals.
+	// authenticated and the handler admits only the services in RETENTION_CALLERS.
 	mux.Handle(handlers.RetentionPath,
-		httptor.AuthenticationMiddleware(handlers.NewRetentionServer(retention), sm.GetAuthenticator(ctx)))
+		httptor.AuthenticationMiddleware(handlers.NewRetentionServer(retention, retentionCallers), sm.GetAuthenticator(ctx)))
 
 	return mux
 }
