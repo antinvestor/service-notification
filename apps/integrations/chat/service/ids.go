@@ -42,22 +42,26 @@ func inboundNotificationID(chatEventID string) (string, error) {
 }
 
 // eventIDFor derives the chat event id of a reply to the notification. Chat sorts a room
-// by id, so the id is the notification's own id, which already sorts replies in the order
-// they were made (same time, then the minting machine's counter), with one lift: a reply
-// never carries a time before the person's message it answers. The answered message is
-// the notification's parent, an inbound notification whose id carries the message's time
-// (inboundNotificationID); the reply is placed one second after it, because an id's time
-// has one-second resolution and, within the same second, the order of ids minted by
-// different machines is arbitrary. Without a parent the notification's own time is used.
-// The id is a pure function of the two ids, so a redelivery sends the same event, which
-// chat treats as already sent.
+// by id, so the id carries the notification's time in its first four bytes, lifted so a
+// reply never carries a time before the person's message it answers: the answered message
+// is the notification's parent, an inbound notification whose id carries the message's
+// time (inboundNotificationID), and the reply is placed one second after it. The other
+// eight bytes are a hash of the notification id: the notification id itself is visible
+// to people and partly predictable, and chat's duplicate check is global, so it must
+// never appear in chat (a guessed id posted first would swallow the reply). Replies made
+// within the same second may therefore sort either way; one message per person is
+// answered at a time, so that is accepted. The id is a pure function of the two ids, so a
+// redelivery sends the same event, which chat treats as already sent.
 func eventIDFor(notificationID, parentID string) (string, error) {
 	source, err := xid.FromString(notificationID)
 	if err != nil {
 		return "", fmt.Errorf("notification id %q is not an xid: %w", notificationID, err)
 	}
 
-	id := source
+	var id xid.ID
+	copy(id[:xidTimeBytes], source[:xidTimeBytes])
+	sum := sha256.Sum256([]byte("chat-reply:" + notificationID))
+	copy(id[xidTimeBytes:], sum[:xidRawBytes-xidTimeBytes])
 	if parent, parentErr := xid.FromString(parentID); parentErr == nil {
 		// One second after the message answered. A parent at the largest time (a client may
 		// date its message there) has no second after it: the sum would wrap to 1970 and

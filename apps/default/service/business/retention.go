@@ -29,7 +29,7 @@ type RetentionResult struct {
 	More bool
 }
 
-// Retention deletes the old notifications of ephemeral routes, one bounded batch a run.
+// Retention deletes the old notifications of ephemeral routes, in bounded batches within a time budget.
 // It is fired by a Trustage schedule, not by a timer in this process.
 type Retention struct {
 	repo   repository.RetentionRepository
@@ -84,7 +84,7 @@ func (r *Retention) Run(ctx context.Context) (RetentionResult, error) {
 		if err != nil {
 			return total, err
 		}
-		if batch.Notifications < r.batch {
+		if batch.Selected < r.batch {
 			return total, nil
 		}
 		if r.now().Sub(start) >= r.budget {

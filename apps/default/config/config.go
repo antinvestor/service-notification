@@ -68,13 +68,16 @@ type NotificationConfig struct {
 // messages people are still reading.
 const MinRetentionAge = 24 * time.Hour
 
-// ValidateRetention rejects a retention age under MinRetentionAge and a batch under one.
+// MaxRetentionBatch bounds one delete transaction.
+const MaxRetentionBatch = 10000
+
+// ValidateRetention rejects a retention age under MinRetentionAge and a batch outside 1..MaxRetentionBatch.
 func (c *NotificationConfig) ValidateRetention() error {
 	if c.RetentionAge < MinRetentionAge {
 		return fmt.Errorf("EPHEMERAL_RETENTION_AGE must be at least %s, got %s", MinRetentionAge, c.RetentionAge)
 	}
-	if c.RetentionBatch < 1 {
-		return fmt.Errorf("EPHEMERAL_RETENTION_BATCH must be positive, got %d", c.RetentionBatch)
+	if c.RetentionBatch < 1 || c.RetentionBatch > MaxRetentionBatch {
+		return fmt.Errorf("EPHEMERAL_RETENTION_BATCH must be between 1 and %d, got %d", MaxRetentionBatch, c.RetentionBatch)
 	}
 	return nil
 }

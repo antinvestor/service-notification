@@ -43,8 +43,8 @@ func timeOf(t *testing.T, id string) time.Time {
 	return parsed.Time()
 }
 
-// Frame derives created_at from the notification id, and the retention job deletes by
-// created_at: an inbound id must carry the time of the chat message.
+// An inbound id carries the time of the chat message (it orders and deduplicates;
+// retention does not read it).
 func TestInboundIDKeepsTheMessageTime(t *testing.T) {
 	t.Parallel()
 	id := mustInboundID(t, ev1)
@@ -60,29 +60,44 @@ func TestInboundIDRejectsAnInvalidEventID(t *testing.T) {
 	require.Error(t, err)
 }
 
-// Chat orders and pages a room by event id, so replies sent in order must have ascending
-// ids, and a reply must sort after the message it answers even in the same second.
-func TestReplyEventIDsAscendAndFollowTheMessageAnswered(t *testing.T) {
+// Chat orders and pages a room by event id: a reply sent later (a later second) sorts
+// later, and a reply sorts after the message it answers even in the same second. Two
+// replies inside one second may be in either order (accepted: one message per person at
+// a time).
+func TestReplyEventIDsFollowTheMessageAnswered(t *testing.T) {
 	t.Parallel()
-	first, second := mustEventID(t, nid1, ""), mustEventID(t, nid2, "")
-	require.Less(t, first, second, "replies sent in order have ascending ids")
+	first := mustEventID(t, nid1, "")
+	later := mustEventID(t, xid.NewWithTime(base.Add(5*time.Second)).String(), "")
+	require.Less(t, first, later, "a reply made seconds later sorts later")
 	require.Equal(t, first, mustEventID(t, nid1, ""), "redelivery gives the same id")
 	require.Equal(t, timeOf(t, nid1), timeOf(t, first), "the id keeps the notification's time")
 
-	// The person's message and the reply were minted in the same second, by different
-	// machines: the reply still sorts after the message it answers.
 	messageID := xid.NewWithTime(timeOf(t, nid1)).String()
 	inbound := mustInboundID(t, messageID)
 	reply := mustEventID(t, nid1, inbound)
 	require.Greater(t, reply, messageID)
-	require.Greater(t, mustEventID(t, nid2, inbound), reply)
+	require.Greater(t, mustEventID(t, nid2, inbound), messageID)
 
-	// A reply minted well after the message keeps its own time.
 	late := xid.NewWithTime(base.Add(time.Hour)).String()
 	require.Equal(t, timeOf(t, late), timeOf(t, mustEventID(t, late, inbound)))
 
-	// A parent that is not an xid is ignored.
 	require.Equal(t, first, mustEventID(t, nid1, "not-an-xid"))
+}
+
+// The notification id is visible to people and partly predictable, and chat's duplicate
+// check is global: the chat event id must not be it, nor share its tail.
+func TestEventIDNeverExposesTheNotificationID(t *testing.T) {
+	t.Parallel()
+	for _, parent := range []string{"", mustInboundID(t, ev1)} {
+		id := mustEventID(t, nid1, parent)
+		require.NotEqual(t, nid1, id)
+		src, err := xid.FromString(nid1)
+		require.NoError(t, err)
+		got, err := xid.FromString(id)
+		require.NoError(t, err)
+		require.NotEqual(t, src[4:], got[4:], "the machine, pid and counter bytes are hashed")
+	}
+	require.NotEqual(t, mustEventID(t, nid1, ""), mustEventID(t, nid2, ""))
 }
 
 func TestOutboundWithAnInvalidNotificationIDIsFailed(t *testing.T) {

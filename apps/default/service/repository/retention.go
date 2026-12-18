@@ -17,6 +17,10 @@ const (
 
 // PurgeResult counts the rows a retention run deleted.
 type PurgeResult struct {
+	// Selected is how many expired notifications the batch found. It can exceed
+	// Notifications when an overlapping run deleted some first; whether work remains is
+	// judged on it, not on what this run deleted.
+	Selected      int
 	Notifications int
 	Statuses      int
 }
@@ -89,7 +93,7 @@ func (r *retentionRepository) PurgeEphemeral(ctx context.Context, olderThan time
 		if notifications.Error != nil {
 			return fmt.Errorf("delete notifications: %w", notifications.Error)
 		}
-		result = PurgeResult{Notifications: int(notifications.RowsAffected), Statuses: int(statuses.RowsAffected)}
+		result = PurgeResult{Selected: len(ids), Notifications: int(notifications.RowsAffected), Statuses: int(statuses.RowsAffected)}
 		return nil
 	})
 	if err != nil {
@@ -133,13 +137,10 @@ func finishRetentionIndexes(ctx context.Context, dbPool pool.Pool) error {
 	return nil
 }
 
-// dropInvalidIndex drops name if it is still invalid and nobody is building it.
+// dropInvalidIndex drops name if nobody is building it and it is still invalid. The
+// activity check comes first and validity last, right before the drop: a build that
+// finishes between the two checks is then seen as valid and kept.
 func dropInvalidIndex(db *gorm.DB, name string) error {
-	if valid, exists, err := indexState(db, name); err != nil {
-		return err
-	} else if valid || !exists {
-		return nil // finished, or gone, since we looked
-	}
 	var building int64
 	err := db.Raw(`SELECT count(*) FROM pg_stat_activity
 		WHERE pid <> pg_backend_pid() AND state <> 'idle' AND query ILIKE ?`,
@@ -149,6 +150,11 @@ func dropInvalidIndex(db *gorm.DB, name string) error {
 	}
 	if building > 0 {
 		return fmt.Errorf("%s is being built by another session; run setup again when it finishes", name)
+	}
+	if valid, exists, stateErr := indexState(db, name); stateErr != nil {
+		return stateErr
+	} else if valid || !exists {
+		return nil // finished, or gone, since we looked
 	}
 	if err = db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + name).Error; err != nil {
 		return fmt.Errorf("dropping invalid %s: %w", name, err)

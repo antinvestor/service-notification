@@ -1,7 +1,7 @@
 {
   "version": "1.0",
   "name": "notification_retention",
-  "description": "Hourly: delete one bounded batch (5,000) of notifications and their statuses older than 30 days on routes marked ephemeral (chat conversation traffic). Notifications on other routes are never touched.",
+  "description": "Hourly: delete notifications (in batches of 5,000, within a time budget per run) and their statuses older than 30 days on routes marked ephemeral (chat conversation traffic). Notifications on other routes are never touched.",
   "schedules": [
     {
       "name": "notification_retention.hourly",
@@ -17,7 +17,7 @@
     {
       "id": "purge",
       "type": "call",
-      "name": "Delete one batch of expired ephemeral-route notifications",
+      "name": "Delete expired ephemeral-route notifications",
       "timeout": "5m",
       "retry": {
         "max_attempts": 3,

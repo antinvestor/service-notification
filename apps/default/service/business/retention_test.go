@@ -21,7 +21,11 @@ func (f *fakeRetentionRepo) PurgeEphemeral(_ context.Context, olderThan time.Tim
 	f.olderThan, f.limit = olderThan, limit
 	i := min(f.calls, len(f.batches)-1)
 	f.calls++
-	return f.batches[i], nil
+	res := f.batches[i]
+	if res.Selected == 0 {
+		res.Selected = res.Notifications
+	}
+	return res, nil
 }
 
 func fixedClock(now time.Time) func() time.Time { return func() time.Time { return now } }
@@ -89,4 +93,19 @@ func TestRetentionRunStopsAtItsBudget(t *testing.T) {
 	require.Less(t, repo.calls, 10, "bounded by the budget")
 	require.Positive(t, repo.calls)
 	require.True(t, result.More, "the last batch was full: work remains")
+}
+
+// A batch that selected a full set but deleted none (an overlapping run took them) is not
+// "nothing left": the run goes on and, at its budget, reports more.
+func TestRetentionRunDoesNotTrustAnEmptyDeleteOfAFullSelection(t *testing.T) {
+	t.Parallel()
+	repo := &fakeRetentionRepo{batches: []repository.PurgeResult{{Selected: 10, Notifications: 0}}}
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	clock := func() time.Time { now = now.Add(time.Second); return now }
+	job := NewRetention(repo, WithRetentionBatch(10), WithRetentionBudget(3*time.Second), WithRetentionClock(clock))
+
+	result, err := job.Run(context.Background())
+	require.NoError(t, err)
+	require.Greater(t, repo.calls, 1)
+	require.True(t, result.More)
 }

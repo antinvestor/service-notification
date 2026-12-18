@@ -96,6 +96,7 @@ func (s *ChatE2ESuite) Test_ChatSendAndReceive() {
 		t.Cleanup(coreSrv.Close)
 		notifCli := notificationv1connect.NewNotificationServiceClient(connect.NewClient(connecthttp.NewTransport(coreSrv.Client(), coreSrv.URL)))
 
+		parentID := xid.New().String() // the person's message this reply answers
 		t.Run("send to a chat route reaches it for a profile with no contacts", func(t *testing.T) {
 			stream, err := notifCli.Send(ctx, &notificationv1.SendRequest{Data: []*notificationv1.Notification{{
 				Id:          xid.New().String(),
@@ -103,6 +104,7 @@ func (s *ChatE2ESuite) Test_ChatSendAndReceive() {
 				Language:    "en",
 				RouteId:     txRoute.GetID(),
 				Recipient:   &commonv1.ContactLink{ProfileId: "p-nocontacts"},
+				ParentId:    parentID,
 				Data:        "plan your day",
 			}}})
 			require.NoError(t, err)
@@ -118,6 +120,7 @@ func (s *ChatE2ESuite) Test_ChatSendAndReceive() {
 			require.NoError(t, proto.Unmarshal(txSink.payloads[0], &got))
 			require.Equal(t, "p-nocontacts", got.GetRecipient().GetProfileId())
 			require.Equal(t, "plan your day", got.GetData())
+			require.Equal(t, parentID, got.GetParentId(), "the parent reaches the integration, which orders the reply after it")
 		})
 
 		t.Run("a chat message is received on the rx route and is not purged", func(t *testing.T) {
@@ -139,6 +142,8 @@ func (s *ChatE2ESuite) Test_ChatSendAndReceive() {
 			require.NoError(t, inbound.Handle(ctx, nil, fact), "a redelivery is the same message")
 
 			require.Eventually(t, func() bool { return rxSink.count() >= 1 }, 20*time.Second, 100*time.Millisecond)
+			time.Sleep(2 * time.Second) // a duplicate publish would have arrived by now
+			require.Equal(t, 1, rxSink.count(), "the redelivery is the same message: published once")
 			rxSink.mu.Lock()
 			var got notificationv1.Notification
 			require.NoError(t, proto.Unmarshal(rxSink.payloads[0], &got))
