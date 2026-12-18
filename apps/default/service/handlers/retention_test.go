@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/antinvestor/service-notification/apps/default/service/business"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/pitabwire/frame/v3/security"
 	"github.com/stretchr/testify/require"
@@ -13,9 +14,9 @@ import (
 
 type fakeRetention struct{ runs int }
 
-func (f *fakeRetention) Run(context.Context) (repository.PurgeResult, error) {
+func (f *fakeRetention) Run(context.Context) (business.RetentionResult, error) {
 	f.runs++
-	return repository.PurgeResult{Notifications: 3, Statuses: 4}, nil
+	return business.RetentionResult{PurgeResult: repository.PurgeResult{Notifications: 3, Statuses: 4}, Batches: 2, More: true}, nil
 }
 
 func call(t *testing.T, h http.Handler, method string, claims *security.AuthenticationClaims) *httptest.ResponseRecorder {
@@ -40,6 +41,8 @@ func TestRetentionHandlerAcceptsOnlyServiceCallers(t *testing.T) {
 	}{
 		{name: "no claims", method: http.MethodPost, status: http.StatusForbidden},
 		{name: "human user", method: http.MethodPost, claims: &security.AuthenticationClaims{}, status: http.StatusForbidden},
+		{name: "internal role without a service identity", method: http.MethodPost,
+			claims: &security.AuthenticationClaims{Roles: []string{security.ConstantSystemInternalRole}}, status: http.StatusForbidden},
 		{name: "service account", method: http.MethodPost, claims: &security.AuthenticationClaims{ServiceName: "service-trustage"}, status: http.StatusOK, runs: 1},
 		{name: "wrong method", method: http.MethodGet, claims: &security.AuthenticationClaims{ServiceName: "service-trustage"}, status: http.StatusMethodNotAllowed},
 	}
@@ -51,7 +54,7 @@ func TestRetentionHandlerAcceptsOnlyServiceCallers(t *testing.T) {
 			require.Equal(t, tc.status, rec.Code)
 			require.Equal(t, tc.runs, job.runs)
 			if tc.runs > 0 {
-				require.JSONEq(t, `{"notifications_deleted":3,"statuses_deleted":4}`, rec.Body.String())
+				require.JSONEq(t, `{"notifications_deleted":3,"statuses_deleted":4,"batches":2,"more":true}`, rec.Body.String())
 			}
 		})
 	}

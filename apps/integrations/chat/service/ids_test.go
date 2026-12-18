@@ -99,3 +99,22 @@ func TestOutboundWithAnInvalidNotificationIDIsFailed(t *testing.T) {
 	require.Len(t, statuses, 1)
 	require.Equal(t, commonv1.STATUS_FAILED, statuses[0].GetStatus())
 }
+
+// An inbound message dated anywhere keeps its id deterministic and valid, and a reply to
+// a message dated at the largest time does not wrap to 1970.
+func TestIDsSurviveExtremeDatesAndDoNotWrap(t *testing.T) {
+	t.Parallel()
+	for _, at := range []time.Time{time.Unix(365*24*3600, 0), time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)} {
+		event := xid.NewWithTime(at).String()
+		id := mustInboundID(t, event)
+		require.Equal(t, id, mustInboundID(t, event), "redelivery gives the same id")
+		require.Equal(t, timeOf(t, event), timeOf(t, id))
+	}
+
+	var maxed xid.ID
+	maxed[0], maxed[1], maxed[2], maxed[3] = 0xff, 0xff, 0xff, 0xff
+	parent := mustInboundID(t, maxed.String())
+	reply := mustEventID(t, nid1, parent)
+	require.GreaterOrEqual(t, reply[:6], parent[:6], "no wrap to an earlier time")
+	require.Equal(t, timeOf(t, parent), timeOf(t, reply))
+}

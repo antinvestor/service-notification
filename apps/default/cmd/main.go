@@ -54,6 +54,10 @@ func main() {
 	if cfg.Name() == "" {
 		cfg.ServiceName = "service_notification"
 	}
+	if err = cfg.ValidateRetention(); err != nil {
+		util.Log(tmpCtx).WithError(err).Fatal("invalid retention configuration")
+		return
+	}
 
 	// Create service
 	ctx, svc := frame.NewServiceWithContext(
@@ -80,9 +84,12 @@ func main() {
 	})
 	// Retention of ephemeral routes runs only when trustage fires its schedule, so a
 	// secure deploy that cannot register it fails rather than keep chat traffic forever.
+	// It runs after the permission manifest: a trustage outage must not stop permissions
+	// being published (RunAfter holds whatever the order steps are registered or named in).
 	svc.Setup().RegisterFunc(trustage.StepName, func(ctx context.Context) error {
 		return trustage.SyncWorkflows(ctx, &cfg, "service-notification", cfg.IsRunSecurely())
 	})
+	svc.Setup().RunAfter(trustage.StepName, setup.NamePermissions)
 	defer svc.Stop(ctx)
 	log := util.Log(ctx)
 

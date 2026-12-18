@@ -2,6 +2,7 @@ package trustage
 
 import (
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,7 +15,10 @@ func TestWithEndpointReplacesPlaceholder(t *testing.T) {
 	t.Parallel()
 	out, err := withEndpoint(fstest.MapFS{"a.json": {Data: []byte(`{"url":"${SERVICE_ENDPOINT}/x"}`)}}, "http://svc.ns.svc:80")
 	require.NoError(t, err)
-	raw, err := out.(fstest.MapFS).ReadFile("a.json")
+	entries, err := fs.ReadDir(out, ".")
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	raw, err := fs.ReadFile(out, "a.json")
 	require.NoError(t, err)
 	require.JSONEq(t, `{"url":"http://svc.ns.svc:80/x"}`, string(raw))
 }

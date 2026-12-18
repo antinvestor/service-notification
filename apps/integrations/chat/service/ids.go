@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/rs/xid"
 )
@@ -11,9 +12,13 @@ import (
 // An xid is 12 bytes: 4 of big-endian unix seconds, then machine, process and counter.
 // Two things read the time back out of an id, so neither id this service derives may
 // carry a made-up one:
-//   - Frame sets a row's created_at from the id it is created with, and retention
-//     deletes by created_at;
+//   - Frame sets a row's created_at from the id it is created with;
 //   - chat orders and pages a room's history by event id.
+//
+// The id's time is still only as good as its source: chat accepts event ids chosen by
+// the client, so an inbound id (and the created_at Frame derives from it) may be dated
+// anywhere. Nothing that must be trustworthy reads it: retention goes by received_at,
+// which the database writes. The dated id serves ordering and deduplication only.
 const (
 	xidTimeBytes = 4
 	xidRawBytes  = 12
@@ -54,7 +59,16 @@ func eventIDFor(notificationID, parentID string) (string, error) {
 
 	id := source
 	if parent, parentErr := xid.FromString(parentID); parentErr == nil {
-		floor := binary.BigEndian.Uint32(parent[:xidTimeBytes]) + 1
+		// One second after the message answered. A parent at the largest time (a client may
+		// date its message there) has no second after it: the sum would wrap to 1970 and
+		// sort the reply first, so the floor stays at the maximum. The reply is then in
+		// the parent's second and orders after it only by the id's remaining bytes. It is
+		// deliberately not clamped to the server's time: that would sort the reply before
+		// a message dated in the future, which is what this lift exists to prevent.
+		floor := binary.BigEndian.Uint32(parent[:xidTimeBytes])
+		if floor < math.MaxUint32 {
+			floor++
+		}
 		if binary.BigEndian.Uint32(id[:xidTimeBytes]) < floor {
 			binary.BigEndian.PutUint32(id[:xidTimeBytes], floor)
 		}

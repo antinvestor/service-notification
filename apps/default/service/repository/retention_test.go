@@ -56,7 +56,7 @@ func (f *retentionFixture) notification(routeID string, age time.Duration, statu
 	require.NoError(f.t, db.Create(n).Error)
 	require.NoError(f.t, db.Create(s).Error)
 	at := time.Now().Add(-age)
-	require.NoError(f.t, db.Exec("UPDATE notifications SET created_at = ? WHERE id = ?", at, n.GetID()).Error)
+	require.NoError(f.t, db.Exec("UPDATE notifications SET received_at = ? WHERE id = ?", at, n.GetID()).Error)
 	return n.GetID()
 }
 
@@ -140,18 +140,18 @@ func (s *RetentionSuite) TestRetentionIndexesExist() {
 	})
 }
 
-// created_at comes from the id a row is created with (Frame derives it), so an id whose
-// time is the message's own keeps a fresh inbound message out of the purge, and an id
-// minted for an old one lets it go. The id's remaining bytes do not matter.
-func (s *RetentionSuite) TestCreatedAtComesFromTheIDTime() {
+// Retention goes by the time the database stored the row, not by the id, whose time an
+// inbound sender chooses: a fresh message with an id dated 1971 survives, and a message
+// received long ago is purged even if its id is dated 2100.
+func (s *RetentionSuite) TestRetentionIgnoresTheTimeInTheID() {
 	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
 		ctx, dbPool := migratedPool(t, dep)
 		f := &retentionFixture{ctx: ctx, db: dbPool, t: t, repo: NewRetentionRepository(dbPool)}
 		ephemeral := f.route("ephemeral-chat", true)
 
-		create := func(at time.Time) string {
-			id := xid.NewWithTime(at)
-			_, err := rand.Read(id[4:]) // the part an integration derives by hashing
+		create := func(idTime time.Time) string {
+			id := xid.NewWithTime(idTime)
+			_, err := rand.Read(id[4:])
 			require.NoError(t, err)
 			n := &models.Notification{RouteID: ephemeral, Message: "hi"}
 			n.ID = id.String()
@@ -159,11 +159,61 @@ func (s *RetentionSuite) TestCreatedAtComesFromTheIDTime() {
 			require.NoError(t, dbPool.DB(ctx, false).Create(n).Error)
 			return n.ID
 		}
-		fresh, old := create(time.Now()), create(time.Now().Add(-40*day))
+		past := create(time.Unix(365*24*3600, 0))                     // 1971, received now
+		future := create(time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)) // 2100, received 40 days ago
+		futureFresh := create(time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC))
+		require.NoError(t, dbPool.DB(ctx, false).Exec("UPDATE notifications SET received_at = ? WHERE id = ?",
+			time.Now().Add(-40*day), future).Error)
+
+		var received time.Time
+		require.NoError(t, dbPool.DB(ctx, false).Raw("SELECT received_at FROM notifications WHERE id = ?", past).Scan(&received).Error)
+		require.WithinDuration(t, time.Now(), received, time.Minute, "the database stamps the row, whatever the id says")
 
 		_, err := f.repo.PurgeEphemeral(ctx, time.Now().Add(-cutoff), 5000)
 		require.NoError(t, err)
-		require.True(t, f.exists("notifications", "id", fresh), "a fresh message survives")
-		require.False(t, f.exists("notifications", "id", old), "an old one is purged")
+		require.True(t, f.exists("notifications", "id", past), "a fresh message with an id dated 1971 survives")
+		require.True(t, f.exists("notifications", "id", futureFresh), "a fresh message with an id dated 2100 survives")
+		require.False(t, f.exists("notifications", "id", future), "a message received 40 days ago is purged whatever its id says")
+	})
+}
+
+// Retiring (soft-deleting) a route that is still marked ephemeral does not stop its old
+// traffic being purged, and the limit spans routes.
+func (s *RetentionSuite) TestRetentionCoversRetiredRoutesAndSpansRoutes() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, dbPool := migratedPool(t, dep)
+		f := &retentionFixture{ctx: ctx, db: dbPool, t: t, repo: NewRetentionRepository(dbPool)}
+		live := f.route("live-chat", true)
+		retired := f.route("retired-chat", true)
+		require.NoError(t, dbPool.DB(ctx, false).Exec("UPDATE routes SET deleted_at = now() WHERE id = ?", retired).Error)
+
+		f.notification(live, 40*day, 4)
+		f.notification(live, 41*day, 4)
+		f.notification(retired, 42*day, 4)
+
+		first, err := f.repo.PurgeEphemeral(ctx, time.Now().Add(-cutoff), 2)
+		require.NoError(t, err)
+		require.Equal(t, 2, first.Notifications, "the limit spans routes")
+		second, err := f.repo.PurgeEphemeral(ctx, time.Now().Add(-cutoff), 2)
+		require.NoError(t, err)
+		require.Equal(t, 1, second.Notifications)
+	})
+}
+
+// An interrupted build leaves an invalid index; setup drops it and builds it again.
+func (s *RetentionSuite) TestInvalidRetentionIndexIsRebuilt() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, dbPool := migratedPool(t, dep)
+		db := dbPool.DB(SystemScope(ctx, "test"), false)
+		require.NoError(t, db.Exec("UPDATE pg_index SET indisvalid = false WHERE indexrelid = ?::regclass", retentionNotificationIndex).Error)
+		valid, exists, err := indexState(db, retentionNotificationIndex)
+		require.NoError(t, err)
+		require.True(t, exists)
+		require.False(t, valid)
+
+		require.NoError(t, finishRetentionIndexes(ctx, dbPool))
+		valid, exists, err = indexState(db, retentionNotificationIndex)
+		require.NoError(t, err)
+		require.True(t, exists && valid)
 	})
 }

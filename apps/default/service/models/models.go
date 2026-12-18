@@ -162,6 +162,12 @@ type Notification struct {
 	StatusID string `gorm:"type:varchar(50)"`
 	Priority int32
 
+	// ReceivedAt is when the database first stored the row: its default, never set by the
+	// application (read-only here), so no caller's clock or chosen id can move it.
+	// Retention goes by it, not by created_at, which Frame derives from the row's id and
+	// which an inbound id can therefore choose.
+	ReceivedAt time.Time `gorm:"->;not null;default:now()"`
+
 	// AttachmentsTrusted records that the caller was trusted to send attachments (the
 	// "ics" calendar): an internal or service caller. Set by the server at Send only.
 	AttachmentsTrusted bool `gorm:"not null;default:false"`

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/pitabwire/frame/v3/config"
@@ -61,4 +62,19 @@ type NotificationConfig struct {
 	// EmailLayoutCacheTTL bounds how long a resolved email layout is reused. A change
 	// applies at once on the replica that made it and within this time on the others.
 	EmailLayoutCacheTTL time.Duration `envDefault:"2m" env:"EMAIL_LAYOUT_CACHE_TTL"`
+}
+
+// MinRetentionAge is the youngest retention age accepted: a shorter one would delete
+// messages people are still reading.
+const MinRetentionAge = 24 * time.Hour
+
+// ValidateRetention rejects a retention age under MinRetentionAge and a batch under one.
+func (c *NotificationConfig) ValidateRetention() error {
+	if c.RetentionAge < MinRetentionAge {
+		return fmt.Errorf("EPHEMERAL_RETENTION_AGE must be at least %s, got %s", MinRetentionAge, c.RetentionAge)
+	}
+	if c.RetentionBatch < 1 {
+		return fmt.Errorf("EPHEMERAL_RETENTION_BATCH must be positive, got %d", c.RetentionBatch)
+	}
+	return nil
 }

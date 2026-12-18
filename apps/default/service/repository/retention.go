@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	retentionNotificationIndex = "idx_notifications_route_created"
+	retentionNotificationIndex = "idx_notifications_route_received"
 	retentionStatusIndex       = "idx_notification_statuses_notification_id"
 )
 
@@ -23,7 +23,7 @@ type PurgeResult struct {
 
 // RetentionRepository deletes the old notifications of ephemeral routes.
 type RetentionRepository interface {
-	// PurgeEphemeral deletes up to limit notifications created before olderThan on routes
+	// PurgeEphemeral deletes up to limit notifications received (stored by the database) before olderThan on routes
 	// marked ephemeral, with their statuses, whatever their state. Notifications on other
 	// routes, with no route or with an unknown route are never touched. It works across
 	// tenants and partitions (a system principal) and may be repeated: a run that finds
@@ -50,20 +50,37 @@ func (r *retentionRepository) PurgeEphemeral(ctx context.Context, olderThan time
 		return result, errors.New("datastore has no writable connection")
 	}
 
-	// Ids first, so the deletes touch a bounded set and the select can use the
-	// (route_id, created_at) index. Soft-deleted rows are included on purpose.
-	var ids []string
-	err := db.Raw(`SELECT n.id FROM notifications n JOIN routes r ON r.id = n.route_id
-		WHERE r.ephemeral AND n.created_at < ? ORDER BY n.created_at LIMIT ?`, olderThan, limit).Scan(&ids).Error
-	if err != nil {
-		return result, fmt.Errorf("select expired ephemeral notifications: %w", err)
+	// Age is the time the database stored the row (received_at), never created_at: Frame
+	// derives created_at from the id, and an inbound id is chosen by the sender.
+	// Ids first, so the delete touches a bounded set. The ephemeral routes are few, so
+	// they are listed and each is read through the (route_id, received_at) index in age
+	// order up to what is left of the limit, instead of sorting the whole backlog with a
+	// join. A soft-deleted route that is still marked ephemeral keeps being purged: the
+	// mark says its traffic is not a record, and retiring the route does not change that.
+	// Soft-deleted notifications are included on purpose.
+	var routeIDs []string
+	if err := db.Raw("SELECT id FROM routes WHERE ephemeral ORDER BY id").Scan(&routeIDs).Error; err != nil {
+		return result, fmt.Errorf("select ephemeral routes: %w", err)
+	}
+	ids := make([]string, 0, limit)
+	for _, routeID := range routeIDs {
+		var batchIDs []string
+		err := db.Raw(`SELECT id FROM notifications WHERE route_id = ? AND received_at < ?
+			ORDER BY received_at LIMIT ?`, routeID, olderThan, limit-len(ids)).Scan(&batchIDs).Error
+		if err != nil {
+			return result, fmt.Errorf("select expired notifications of route %s: %w", routeID, err)
+		}
+		ids = append(ids, batchIDs...)
+		if len(ids) >= limit {
+			break
+		}
 	}
 	if len(ids) == 0 {
 		return result, nil
 	}
 
 	// Children before parents, in one transaction: a failure leaves both for the next run.
-	err = db.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
 		statuses := tx.Exec("DELETE FROM notification_statuses WHERE notification_id IN ?", ids)
 		if statuses.Error != nil {
 			return fmt.Errorf("delete statuses: %w", statuses.Error)
@@ -83,14 +100,18 @@ func (r *retentionRepository) PurgeEphemeral(ctx context.Context, olderThan time
 
 // finishRetentionIndexes builds the indexes the retention job relies on, outside the
 // migration transaction and while the service keeps running (CREATE INDEX CONCURRENTLY).
-// A valid index means done; an invalid one left by an interrupted build is rebuilt.
+// A valid index means done. An invalid one is what an interrupted build leaves behind: it
+// is dropped and built again from the start (a build is not resumable), but only after
+// checking again that it is still invalid and that no other session is building it, so
+// two overlapping setup runs do not drop each other's work. The build reads the whole
+// table: on a large one the migrate job needs a long deadline (see the retention report).
 func finishRetentionIndexes(ctx context.Context, dbPool pool.Pool) error {
 	db := dbPool.DB(SystemScope(ctx, "retention indexes"), false)
 	if db == nil {
 		return errors.New("datastore has no writable connection")
 	}
 	for _, index := range []struct{ name, on string }{
-		{retentionNotificationIndex, "notifications (route_id, created_at)"},
+		{retentionNotificationIndex, "notifications (route_id, received_at)"},
 		{retentionStatusIndex, "notification_statuses (notification_id)"},
 	} {
 		valid, exists, err := indexState(db, index.name)
@@ -101,13 +122,36 @@ func finishRetentionIndexes(ctx context.Context, dbPool pool.Pool) error {
 			continue
 		}
 		if exists {
-			if err = db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + index.name).Error; err != nil {
-				return fmt.Errorf("dropping invalid %s: %w", index.name, err)
+			if err = dropInvalidIndex(db, index.name); err != nil {
+				return err
 			}
 		}
 		if err = db.Exec("CREATE INDEX CONCURRENTLY IF NOT EXISTS " + index.name + " ON " + index.on).Error; err != nil {
 			return fmt.Errorf("creating %s: %w", index.name, err)
 		}
+	}
+	return nil
+}
+
+// dropInvalidIndex drops name if it is still invalid and nobody is building it.
+func dropInvalidIndex(db *gorm.DB, name string) error {
+	if valid, exists, err := indexState(db, name); err != nil {
+		return err
+	} else if valid || !exists {
+		return nil // finished, or gone, since we looked
+	}
+	var building int64
+	err := db.Raw(`SELECT count(*) FROM pg_stat_activity
+		WHERE pid <> pg_backend_pid() AND state <> 'idle' AND query ILIKE ?`,
+		"%create index concurrently%"+name+"%").Scan(&building).Error
+	if err != nil {
+		return fmt.Errorf("checking for a build of %s: %w", name, err)
+	}
+	if building > 0 {
+		return fmt.Errorf("%s is being built by another session; run setup again when it finishes", name)
+	}
+	if err = db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + name).Error; err != nil {
+		return fmt.Errorf("dropping invalid %s: %w", name, err)
 	}
 	return nil
 }

@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"sort"
 	"strings"
-	"testing/fstest"
+	"time"
 
 	"github.com/antinvestor/common/v3"
 	"github.com/antinvestor/common/v3/connection"
@@ -108,7 +109,7 @@ func SyncWorkflows(ctx context.Context, cfg any, service string, required bool) 
 // withEndpoint copies the workflow files of fsys with EndpointPlaceholder
 // replaced by endpoint.
 func withEndpoint(fsys fs.FS, endpoint string) (fs.FS, error) {
-	out := fstest.MapFS{}
+	out := &memFS{files: map[string][]byte{}}
 	err := fs.WalkDir(fsys, ".", func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
 			return walkErr
@@ -117,8 +118,54 @@ func withEndpoint(fsys fs.FS, endpoint string) (fs.FS, error) {
 		if readErr != nil {
 			return readErr
 		}
-		out[path] = &fstest.MapFile{Data: []byte(strings.ReplaceAll(string(raw), EndpointPlaceholder, endpoint))}
+		out.files[path] = []byte(strings.ReplaceAll(string(raw), EndpointPlaceholder, endpoint))
 		return nil
 	})
 	return out, err
 }
+
+// memFS is a flat in-memory file system: the root directory and its files. It offers
+// what the workflow loader uses (listing the root, reading a file).
+type memFS struct {
+	files map[string][]byte
+}
+
+func (m *memFS) Open(name string) (fs.File, error) {
+	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrInvalid}
+}
+
+func (m *memFS) ReadFile(name string) ([]byte, error) {
+	raw, ok := m.files[name]
+	if !ok {
+		return nil, &fs.PathError{Op: "read", Path: name, Err: fs.ErrNotExist}
+	}
+	return append([]byte(nil), raw...), nil
+}
+
+func (m *memFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	if name != "." {
+		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
+	}
+	names := make([]string, 0, len(m.files))
+	for n := range m.files {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	entries := make([]fs.DirEntry, 0, len(names))
+	for _, n := range names {
+		entries = append(entries, fs.FileInfoToDirEntry(memInfo{name: n, size: int64(len(m.files[n]))}))
+	}
+	return entries, nil
+}
+
+type memInfo struct {
+	name string
+	size int64
+}
+
+func (i memInfo) Name() string       { return i.name }
+func (i memInfo) Size() int64        { return i.size }
+func (i memInfo) Mode() fs.FileMode  { return 0o444 }
+func (i memInfo) ModTime() time.Time { return time.Time{} }
+func (i memInfo) IsDir() bool        { return false }
+func (i memInfo) Sys() any           { return nil }
