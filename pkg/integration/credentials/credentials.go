@@ -15,6 +15,8 @@ import (
 	settingsv1 "buf.build/gen/go/antinvestor/settingz/protocolbuffers/go/settings/v1"
 	"connectrpc.com/connect/v2"
 	"github.com/antinvestor/service-notification/pkg/constants"
+	"github.com/pitabwire/frame/v3/security"
+	"github.com/pitabwire/util"
 )
 
 // ErrNoConnection is returned when neither a connection nor a route id header is present.
@@ -30,6 +32,9 @@ const DefaultCacheTTL = 5 * time.Minute
 // when present, otherwise the route id the notification was queued on. Both are
 // attached by the notification service's out-queue step, so a route row plus one
 // setting is enough to enable a provider for a partition.
+//
+// Connections belong to a partition: each lookup names the one ctx carries (see
+// InRoutePartition), and cached values are kept per partition.
 type Resolver struct {
 	settingsCli settingsv1connect.SettingsServiceClient
 	object      string
@@ -70,8 +75,23 @@ func ConnectionName(headers map[string]string) string {
 	return headers[constants.RouteIDHeaderName]
 }
 
-// Resolve returns the credential map for the connection identified by the headers.
+// InRoutePartition returns ctx naming the partition that owns the message's route: the
+// connection a message is sent with is that partition's, whoever the message is from.
+// Messages without the route's partition (queued by an older notification service) keep
+// the partition ctx already names, the notification's own.
+func InRoutePartition(ctx context.Context, headers map[string]string) context.Context {
+	tenantID := headers[constants.RouteTenantIDHeaderName]
+	partitionID := headers[constants.RoutePartitionIDHeaderName]
+	if tenantID == "" || partitionID == "" {
+		return ctx
+	}
+	return util.SetTenancy(ctx, &security.AuthenticationClaims{TenantID: tenantID, PartitionID: partitionID})
+}
+
+// Resolve returns the credential map for the connection identified by the headers, read
+// in the partition that owns the message's route.
 func (r *Resolver) Resolve(ctx context.Context, headers map[string]string) (map[string]string, error) {
+	ctx = InRoutePartition(ctx, headers)
 	name := ConnectionName(headers)
 	if name == "" {
 		return nil, ErrNoConnection
@@ -79,9 +99,11 @@ func (r *Resolver) Resolve(ctx context.Context, headers map[string]string) (map[
 	return r.ResolveByName(ctx, name)
 }
 
-// ResolveByName returns the credential map stored under the given connection name.
+// ResolveByName returns the credential map stored under the given connection name in the
+// partition ctx names.
 func (r *Resolver) ResolveByName(ctx context.Context, name string) (map[string]string, error) {
-	if values, ok := r.cached(name); ok {
+	key := cacheKey(ctx, name)
+	if values, ok := r.cached(key); ok {
 		return values, nil
 	}
 	if r.settingsCli == nil {
@@ -107,7 +129,7 @@ func (r *Resolver) ResolveByName(ctx context.Context, name string) (map[string]s
 		return nil, fmt.Errorf("credentials for connection %q: value is not a JSON object of strings: %w", name, err)
 	}
 
-	r.store(name, values)
+	r.store(key, values)
 	return values, nil
 }
 
@@ -139,31 +161,41 @@ func (r *Resolver) fetch(ctx context.Context, key *settingsv1.Setting) (string, 
 	}
 }
 
-// Forget drops a cached connection, for example after the provider rejected its token.
-func (r *Resolver) Forget(name string) {
+// Forget drops the cached connection identified by the headers, for example after the
+// provider rejected its token.
+func (r *Resolver) Forget(ctx context.Context, headers map[string]string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.cache, name)
+	delete(r.cache, cacheKey(InRoutePartition(ctx, headers), ConnectionName(headers)))
 }
 
-func (r *Resolver) cached(name string) (map[string]string, bool) {
+// cacheKey is the connection's name in the partition ctx names.
+func cacheKey(ctx context.Context, name string) string {
+	tenancy := util.GetTenancy(ctx)
+	if tenancy == nil {
+		return "//" + name
+	}
+	return tenancy.GetTenantID() + "/" + tenancy.GetPartitionID() + "/" + name
+}
+
+func (r *Resolver) cached(key string) (map[string]string, bool) {
 	if r.ttl <= 0 {
 		return nil, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	entry, ok := r.cache[name]
+	entry, ok := r.cache[key]
 	if !ok || time.Now().After(entry.expiresAt) {
 		return nil, false
 	}
 	return entry.values, true
 }
 
-func (r *Resolver) store(name string, values map[string]string) {
+func (r *Resolver) store(key string, values map[string]string) {
 	if r.ttl <= 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.cache[name] = cachedEntry{values: values, expiresAt: time.Now().Add(r.ttl)}
+	r.cache[key] = cachedEntry{values: values, expiresAt: time.Now().Add(r.ttl)}
 }

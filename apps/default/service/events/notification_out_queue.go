@@ -200,6 +200,7 @@ func (event *NotificationOutQueue) Execute(ctx context.Context, payload any) err
 		constants.PartitionIDHeaderName: n.PartitionID,
 		constants.RouteIDHeaderName:     n.RouteID,
 	}
+	event.addRouteOwner(ctx, logger, n.RouteID, metadata)
 
 	// Queue a message for further processing by peripheral services
 	err = publishToRoute(ctx, event.qMan, event.routeRepo, n.GetID(), n.RouteID, binaryProto, metadata)
@@ -232,6 +233,23 @@ func (event *NotificationOutQueue) Execute(ctx context.Context, payload any) err
 
 	logger.Debug("event handler completed successfully")
 	return nil
+}
+
+// addRouteOwner names the partition that owns the route, read from the stored route: the
+// integration looks the route's credentials up there. The message still goes out when the
+// route cannot be read; the integration then uses the notification's own partition.
+func (event *NotificationOutQueue) addRouteOwner(ctx context.Context, logger *util.LogEntry, routeID string,
+	metadata map[string]string) {
+	if routeID == "" {
+		return
+	}
+	route, err := event.routeRepo.GetByID(repository.SystemScope(ctx, "partition owning a send route"), routeID)
+	if err != nil {
+		logger.WithError(err).WithField("route_id", routeID).Warn("could not read the partition owning the route")
+		return
+	}
+	metadata[constants.RouteTenantIDHeaderName] = route.TenantID
+	metadata[constants.RoutePartitionIDHeaderName] = route.PartitionID
 }
 
 func (event *NotificationOutQueue) formatOutboundNotification(ctx context.Context, logger *util.LogEntry, n *models.Notification, templateMap map[string]string) (map[string]string, error) {

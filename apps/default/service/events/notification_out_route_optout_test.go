@@ -9,6 +9,7 @@ import (
 	"github.com/antinvestor/service-notification/apps/default/service/models"
 	"github.com/antinvestor/service-notification/apps/default/service/repository"
 	"github.com/pitabwire/frame/v3/frametests/definition"
+	"github.com/pitabwire/util"
 	"github.com/rs/xid"
 	"github.com/stretchr/testify/require"
 )
@@ -334,5 +335,73 @@ func (s *NotificationOutRouteTestSuite) Test_SignInCodesUsePlatformRoute() {
 		require.Equal(t, own.GetID(), route(t, "empty-partition", true).RouteID, "no platform route for the channel: the partition's")
 		require.Equal(t, seededMailRouteID, routeTo(t, "cm2", "platform-partition", true).RouteID,
 			"an email code keeps its partition's sender: only WhatsApp codes use the platform number")
+	})
+}
+
+// A notification naming its route may only name a route of its own partition, or, for a
+// sign-in code, the platform's route: the integration sends with the credentials of the
+// partition owning the route. Any other route is refused and the notification fails.
+func (s *NotificationOutRouteTestSuite) Test_ExplicitRouteMustBeOwnPartitions() {
+	profiles := map[string]*profilev1.ProfileObject{"pp1": {Id: "pp1", Contacts: []*profilev1.ContactObject{
+		{Id: "cp1", Type: profilev1.ContactType_MSISDN, Detail: "+254700000009", Verified: true}}}}
+
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, notificationRepo, routeRepo, optOutRepo := s.createReposWithOptOuts(t, dep)
+		system := repository.SystemScope(ctx, "test")
+		addRoute := func(tenantID, partitionID, routeType string) *models.Route {
+			r := &models.Route{Name: "tx", Mode: models.RouteModeTransmit, RouteType: routeType, Uri: "mem://tx-" + util.IDString()}
+			r.GenID(ctx)
+			r.TenantID, r.PartitionID = tenantID, partitionID
+			require.NoError(t, routeRepo.Create(system, r))
+			return r
+		}
+		own := addRoute(seededTenantID, seededPartitionID, models.RouteTypeWhatsAppForm)
+		platform := addRoute("platform-tenant", "platform-partition", models.RouteTypeWhatsAppForm)
+		platformSMS := addRoute("platform-tenant", "platform-partition", models.RouteTypeSMSForm)
+		other := addRoute("other-tenant", "other-partition", models.RouteTypeWhatsAppForm)
+		sameTenant := addRoute(seededTenantID, "other-partition", models.RouteTypeWhatsAppForm)
+
+		tests := []struct {
+			name    string
+			route   *models.Route
+			exempt  bool
+			allowed bool
+		}{
+			{name: "the partition's own route", route: own, allowed: true},
+			{name: "another tenant's route", route: other},
+			{name: "another partition of the same tenant", route: sameTenant},
+			{name: "the platform's route for an ordinary message", route: platform},
+			{name: "the platform's route for a sign-in code", route: platform, exempt: true, allowed: true},
+			{name: "the platform's route of another channel for a sign-in code", route: platformSMS, exempt: true},
+			{name: "another tenant's route for a sign-in code", route: other, exempt: true},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				n := &models.Notification{RecipientContactID: "cp1", OutBound: true, OptOutExempt: tt.exempt, RouteID: tt.route.GetID()}
+				n.GenID(ctx)
+				n.TenantID, n.PartitionID = seededTenantID, seededPartitionID
+				require.NoError(t, notificationRepo.Create(ctx, n))
+				rec := &recordingEvents{}
+				handler := NewNotificationOutRoute(ctx, rec, &profilesByID{profiles: profiles}, notificationRepo, routeRepo, optOutRepo).
+					WithPriorityRoutePartition("platform-partition")
+				id := n.GetID()
+				require.NoError(t, handler.Execute(ctx, &id), "a refused route is not redelivered")
+
+				statuses := rec.statuses()
+				require.Len(t, statuses, 1)
+				saved, err := notificationRepo.GetByID(ctx, id)
+				require.NoError(t, err)
+				if tt.allowed {
+					require.Equal(t, int32(commonv1.STATUS_QUEUED), statuses[0].Status, "extra: %v", statuses[0].Extra)
+					require.NotNil(t, saved.RoutedAt)
+					require.Len(t, rec.emitted[NotificationOutQueueEvent], 1)
+					return
+				}
+				require.Equal(t, int32(commonv1.STATUS_FAILED), statuses[0].Status)
+				require.Contains(t, statuses[0].Extra["error"], ErrRouteNotAllowed.Error())
+				require.Nil(t, saved.RoutedAt, "a refused notification is never handed to delivery")
+				require.Empty(t, rec.emitted[NotificationOutQueueEvent])
+			})
+		}
 	})
 }
