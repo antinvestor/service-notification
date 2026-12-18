@@ -245,3 +245,23 @@ func (s *RetentionSuite) TestAddedColumnsKeepTheirDefaultsAndNotNull() {
 		}
 	})
 }
+
+// A route unmarked between the selection and the delete keeps its rows (and statuses).
+func (s *RetentionSuite) TestRouteUnmarkedBeforeTheDeleteKeepsItsRows() {
+	s.WithTestDependancies(s.T(), func(t *testing.T, dep *definition.DependencyOption) {
+		ctx, dbPool := migratedPool(t, dep)
+		f := &retentionFixture{ctx: ctx, db: dbPool, t: t}
+		route := f.route("chat-unmarked", true)
+		id := f.notification(route, 40*day, 4)
+
+		repo := &retentionRepository{pool: dbPool, beforeDelete: func() {
+			require.NoError(t, dbPool.DB(ctx, false).Exec("UPDATE routes SET ephemeral = false WHERE id = ?", route).Error)
+		}}
+		result, err := repo.PurgeEphemeral(ctx, time.Now().Add(-cutoff), 5000)
+		require.NoError(t, err)
+		require.Equal(t, 1, result.Selected)
+		require.Zero(t, result.Notifications)
+		require.True(t, f.exists("notifications", "id", id), "kept")
+		require.True(t, f.exists("notification_statuses", "notification_id", id), "with its statuses")
+	})
+}

@@ -37,6 +37,8 @@ type RetentionRepository interface {
 
 type retentionRepository struct {
 	pool pool.Pool
+	// beforeDelete, if set, runs between selecting the ids and deleting them (tests).
+	beforeDelete func()
 }
 
 // NewRetentionRepository returns the repository over dbPool.
@@ -83,15 +85,20 @@ func (r *retentionRepository) PurgeEphemeral(ctx context.Context, olderThan time
 		return result, nil
 	}
 
+	if r.beforeDelete != nil {
+		r.beforeDelete()
+	}
+
 	// Children before parents, in one transaction: a failure leaves both for the next run.
 	err := db.Transaction(func(tx *gorm.DB) error {
-		// The route check is repeated here: a route unmarked since the selection keeps its rows.
+		// The ephemeral mark is checked again here, against the routes table itself, not the
+		// list read at selection: a route unmarked since then keeps its rows.
 		statuses := tx.Exec(`DELETE FROM notification_statuses WHERE notification_id IN
-			(SELECT id FROM notifications WHERE id IN ? AND route_id IN ?)`, ids, routeIDs)
+			(SELECT id FROM notifications WHERE id IN ? AND route_id IN (SELECT id FROM routes WHERE ephemeral))`, ids)
 		if statuses.Error != nil {
 			return fmt.Errorf("delete statuses: %w", statuses.Error)
 		}
-		notifications := tx.Exec("DELETE FROM notifications WHERE id IN ? AND route_id IN ?", ids, routeIDs)
+		notifications := tx.Exec("DELETE FROM notifications WHERE id IN ? AND route_id IN (SELECT id FROM routes WHERE ephemeral)", ids)
 		if notifications.Error != nil {
 			return fmt.Errorf("delete notifications: %w", notifications.Error)
 		}

@@ -45,6 +45,12 @@ func TestConfigValidation(t *testing.T) {
 		{name: "missing event id secret", mutate: func(c *config.ChatConfig) { c.EventIDSecret = "" }, wantErr: "CHAT_EVENT_ID_SECRET"},
 		{name: "short event id secret", mutate: func(c *config.ChatConfig) { c.EventIDSecret = "too-short-secret" }, wantErr: "CHAT_EVENT_ID_SECRET"},
 		{name: "padded short event id secret", mutate: func(c *config.ChatConfig) { c.EventIDSecret = "  0123456789abcdef  \n" }, wantErr: "CHAT_EVENT_ID_SECRET"},
+		{name: "secret with a trailing newline is refused, not trimmed", mutate: func(c *config.ChatConfig) {
+			c.EventIDSecret = "0123456789abcdef0123456789abcdef\n"
+		}, wantErr: "whitespace"},
+		{name: "secret with a leading space is refused", mutate: func(c *config.ChatConfig) {
+			c.EventIDSecret = " 0123456789abcdef0123456789abcdef"
+		}, wantErr: "whitespace"},
 		{name: "bad cache size", mutate: func(c *config.ChatConfig) { c.RoomCacheSize = 0 }, wantErr: "ROOM_CACHE_SIZE"},
 		{name: "mem tx queue in production", mutate: func(c *config.ChatConfig) {
 			c.ServiceEnvironment = "production"
@@ -77,4 +83,27 @@ func TestConfigErrorNeverEchoesTheSecret(t *testing.T) {
 	err := cfg.Validate()
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "short-but-secret")
+}
+
+func TestNormalizeTrimsIdsAndURIsButNotTheSecret(t *testing.T) {
+	t.Parallel()
+	cfg := validConfig()
+	cfg.TxRouteID = "overdo-chat\n"
+	cfg.RxRouteID = " overdo-in "
+	cfg.ChatServiceURI = "chat.stawi:80\n"
+	cfg.NotificationServiceURI = "\tnotification:80"
+	cfg.EventIDSecret = "0123456789abcdef0123456789abcdef"
+	cfg.Normalise()
+
+	require.Equal(t, "overdo-chat", cfg.TxRouteID)
+	require.Equal(t, "overdo-in", cfg.RxRouteID)
+	require.Equal(t, "chat.stawi:80", cfg.ChatServiceURI)
+	require.Equal(t, "notification:80", cfg.NotificationServiceURI)
+	require.Equal(t, "0123456789abcdef0123456789abcdef", cfg.EventIDSecret)
+	require.NoError(t, cfg.Validate())
+
+	cfg.EventIDSecret = "0123456789abcdef0123456789abcdef\n"
+	cfg.Normalise()
+	require.Equal(t, "0123456789abcdef0123456789abcdef\n", cfg.EventIDSecret, "the secret is never changed silently")
+	require.Error(t, cfg.Validate())
 }

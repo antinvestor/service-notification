@@ -47,6 +47,19 @@ type ChatConfig struct {
 	RoomCacheSize int `envDefault:"100000" env:"ROOM_CACHE_SIZE"`
 }
 
+// Normalise trims the surrounding whitespace of the route ids, URIs, queue and room names,
+// once, where the config is loaded (a stray newline in an env value must not change what
+// is compared or dialled). The event id secret is never changed: Validate refuses one
+// with surrounding whitespace instead.
+func (c *ChatConfig) Normalise() {
+	for _, v := range []*string{
+		&c.ChatServiceURI, &c.NotificationServiceURI, &c.TxRouteID, &c.RxRouteID,
+		&c.TxQueueName, &c.TxQueueURI, &c.InboundQueueName, &c.InboundQueueURI, &c.BotRoomName,
+	} {
+		*v = strings.TrimSpace(*v)
+	}
+}
+
 // Validate reports every missing or unsafe setting.
 func (c *ChatConfig) Validate() error {
 	var errs []error
@@ -64,8 +77,11 @@ func (c *ChatConfig) Validate() error {
 			errs = append(errs, fmt.Errorf("%s is required", r.env))
 		}
 	}
-	if len(strings.TrimSpace(c.EventIDSecret)) < MinEventIDSecretBytes {
+	if len(c.EventIDSecret) < MinEventIDSecretBytes {
 		errs = append(errs, fmt.Errorf("CHAT_EVENT_ID_SECRET is required and must be at least %d bytes", MinEventIDSecretBytes))
+	}
+	if c.EventIDSecret != strings.TrimSpace(c.EventIDSecret) {
+		errs = append(errs, errors.New("CHAT_EVENT_ID_SECRET must not start or end with whitespace"))
 	}
 	if c.RoomCacheSize <= 0 {
 		errs = append(errs, errors.New("ROOM_CACHE_SIZE must be positive"))

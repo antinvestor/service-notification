@@ -60,7 +60,7 @@ nats://<user>:<password>@nats.<env>-queue.svc:4222?jetstream=true
   &consumer_durable_name=<unique durable name per queue>
   &consumer_filter_subject=<the queue's subject>
   &consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_replay_policy=instant
-  &consumer_ack_wait=30s&consumer_max_deliver=-1
+  &consumer_ack_wait=1m&consumer_max_deliver=-1
   &consumer_backoff=30s,2m,10m,30m
 ```
 
@@ -68,7 +68,8 @@ nats://<user>:<password>@nats.<env>-queue.svc:4222?jetstream=true
 - Explicit ack: the worker acknowledges only by returning nil; an error means redelivery.
 - `consumer_max_deliver=-1`: never give up. A permanent refusal is acknowledged by the
   worker (and the notification reported failed), so only real outages are retried.
-- `consumer_ack_wait=30s` must exceed the worker's slowest call (`CHAT_HTTP_TIMEOUT`).
+- `consumer_ack_wait=1m` must exceed the worker's slowest delivery: up to five chat calls
+  (resolve, send, a re-resolve and resend, status update) of `CHAT_HTTP_TIMEOUT` (10 s) each.
 - `consumer_backoff` spaces the redeliveries of a failing message.
 - Stream limits: `workqueue` retention, `file` storage, and a replica count of 1 as the
   core uses; the subject filter must be inside `stream_subjects`.

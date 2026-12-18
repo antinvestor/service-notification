@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
@@ -26,6 +25,7 @@ func main() {
 		util.Log(ctx).WithError(err).Fatal("could not process configs")
 		return
 	}
+	cfg.Normalise()
 	if err = cfg.Validate(); err != nil {
 		util.Log(ctx).WithError(err).Fatal("invalid chat integration configuration")
 		return
@@ -51,7 +51,7 @@ func main() {
 	}
 
 	rooms := service.NewRoomResolver(chatCli, cfg.BotRoomName, cfg.RoomCacheSize)
-	outbound := service.NewOutbound(rooms, chatCli, notificationCli, []byte(strings.TrimSpace(cfg.EventIDSecret)), cfg.TxRouteID)
+	outbound := service.NewOutbound(rooms, chatCli, notificationCli, []byte(cfg.EventIDSecret), cfg.TxRouteID)
 	inbound := service.NewInbound(notificationCli, cfg.RxRouteID)
 
 	svc.Init(ctx,
