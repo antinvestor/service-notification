@@ -1,22 +1,22 @@
 module github.com/antinvestor/service-notification
 
-go 1.27.0
+go 1.27.5
 
 require (
 	buf.build/gen/go/antinvestor/common/protocolbuffers/go v1.36.12-20261210190408-e1a7c9965ee3.2
-	buf.build/gen/go/antinvestor/notification/connectrpc/go/v2 v2.2.0-20261209161736-5ff61fb5fde9.1
-	buf.build/gen/go/antinvestor/notification/protocolbuffers/go v1.36.12-20261209161736-5ff61fb5fde9.2
-	buf.build/gen/go/antinvestor/profile/connectrpc/go/v2 v2.2.0-20261210210529-525c00d878aa.1
-	buf.build/gen/go/antinvestor/profile/protocolbuffers/go v1.36.12-20261210210529-525c00d878aa.2
-	buf.build/gen/go/antinvestor/settingz/connectrpc/go/v2 v2.2.0-20261210210529-76ef121f4788.1
-	buf.build/gen/go/antinvestor/settingz/protocolbuffers/go v1.36.12-20261210210529-76ef121f4788.2
+	buf.build/gen/go/antinvestor/notification/connectrpc/go/v2 v2.2.0-20261219001158-e027451ab335.1
+	buf.build/gen/go/antinvestor/notification/protocolbuffers/go v1.36.12-20261219001158-e027451ab335.2
+	buf.build/gen/go/antinvestor/profile/connectrpc/go/v2 v2.2.0-20261219044045-f90d94f7f3d9.1
+	buf.build/gen/go/antinvestor/profile/protocolbuffers/go v1.36.12-20261219044045-f90d94f7f3d9.2
+	buf.build/gen/go/antinvestor/settingz/connectrpc/go/v2 v2.2.0-20261219044045-9a0ca38302c3.1
+	buf.build/gen/go/antinvestor/settingz/protocolbuffers/go v1.36.12-20261219044045-9a0ca38302c3.2
 	buf.build/gen/go/antinvestor/tenancy/connectrpc/go/v2 v2.2.0-20261210192230-57cf9ebb5537.1
 	buf.build/gen/go/antinvestor/tenancy/protocolbuffers/go v1.36.12-20261210192230-57cf9ebb5537.2
-	buf.build/gen/go/stawi/chat/connectrpc/go/v2 v2.0.1-20261020134229-99e7af4fee39.1
-	buf.build/gen/go/stawi/chat/protocolbuffers/go v1.36.12-20261020134229-99e7af4fee39.2
+	buf.build/gen/go/stawi/chat/connectrpc/go/v2 v2.2.0-20261216233520-2cfdc493a3ba.1
+	buf.build/gen/go/stawi/chat/protocolbuffers/go v1.36.12-20261216233520-2cfdc493a3ba.2
 	connectrpc.com/connect/v2 v2.2.0
 	github.com/antinvestor/common/v3 v3.2.0
-	github.com/antinvestor/service-trustage v0.6.5
+	github.com/antinvestor/service-trustage v0.6.10
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/gorilla/mux v1.8.1
 	github.com/jackc/pgx/v5 v5.13.0
@@ -30,7 +30,7 @@ require (
 	github.com/wneessen/go-mail v0.8.2
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/sdk/metric v1.48.0
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	golang.org/x/net v0.65.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
