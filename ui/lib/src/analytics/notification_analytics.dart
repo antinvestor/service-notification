@@ -1,5 +1,5 @@
 import 'package:antinvestor_ui_core/antinvestor_ui_core.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Metric names emitted by service-notification's business instrumentation
 /// (`notifications_*` counters in apps/default/service/events/metrics.go).

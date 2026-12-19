@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// A dropdown selector for choosing a notification language.
 class LanguageSelector extends StatelessWidget {

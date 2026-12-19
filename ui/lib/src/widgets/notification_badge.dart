@@ -1,6 +1,6 @@
 import 'package:antinvestor_api_notification/antinvestor_api_notification.dart'
     as notif;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../providers/notification_providers.dart';

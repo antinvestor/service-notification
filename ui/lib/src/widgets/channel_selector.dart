@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// A multi-select chip widget for choosing notification channels
 /// (e.g., SMS, Email, Push, WhatsApp).
