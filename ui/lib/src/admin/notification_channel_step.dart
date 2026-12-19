@@ -404,9 +404,8 @@ class NotificationChannelStep extends PartitionConfigStep {
   ) async {
     final res = await _resolve(context, const PartitionConfigInput());
     final checks = <PartitionConfigFinding>[
-      ..._findings(
-        res,
-      ).where((f) => f.status != PartitionConfigStatus.needsAttention),
+      ..._findings(res)
+          .where((f) => f.status != PartitionConfigStatus.needsAttention),
     ];
     Future<void> probeCheck(
       String resource,

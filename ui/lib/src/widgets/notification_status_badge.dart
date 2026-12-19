@@ -1,5 +1,5 @@
 import 'package:antinvestor_ui_core/antinvestor_ui_core.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// Thin wrapper around `StatusBadge.fromEnum` that maps notification status
 /// strings to a label/color/icon. Centralizes the mapping in one place so

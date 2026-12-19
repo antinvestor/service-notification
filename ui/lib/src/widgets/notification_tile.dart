@@ -1,6 +1,6 @@
 import 'package:antinvestor_api_notification/antinvestor_api_notification.dart'
     as notif;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'notification_status_badge.dart';
 import 'priority_badge.dart';

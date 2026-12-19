@@ -3,7 +3,7 @@ import 'package:antinvestor_api_notification/antinvestor_api_notification.dart'
 import 'package:antinvestor_ui_core/navigation/nav_items.dart';
 import 'package:antinvestor_ui_core/permissions/permission_manifest.dart';
 import 'package:antinvestor_ui_core/routing/route_module.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:go_router/go_router.dart';
 
 import '../screens/end_user_inbox_screen.dart';

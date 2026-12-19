@@ -1,5 +1,5 @@
 import 'package:antinvestor_api_notification/antinvestor_api_notification.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// A preview card showing a template's name and its data entries
 /// grouped by language.
