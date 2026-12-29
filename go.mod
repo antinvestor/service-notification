@@ -16,13 +16,13 @@ require (
 	buf.build/gen/go/stawi/chat/protocolbuffers/go v1.36.12-20261216233520-2cfdc493a3ba.2
 	connectrpc.com/connect/v2 v2.2.0
 	github.com/antinvestor/common/v3 v3.2.0
-	github.com/antinvestor/service-trustage v0.6.12
+	github.com/antinvestor/service-trustage v0.6.13
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/gorilla/mux v1.8.1
 	github.com/jackc/pgx/v5 v5.14.0
 	github.com/linxGnu/gosmpp v0.3.1
 	github.com/microcosm-cc/bluemonday v1.0.27
-	github.com/pitabwire/frame/v3 v3.0.9
+	github.com/pitabwire/frame/v3 v3.0.10
 	github.com/pitabwire/util v0.9.1
 	github.com/rs/xid v1.6.0
 	github.com/stretchr/testify v1.12.1
@@ -60,7 +60,7 @@ require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/caarlos0/env/v11 v11.4.2 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
-	github.com/cenkalti/backoff/v7 v7.1.1 // indirect
+	github.com/cenkalti/backoff/v7 v7.1.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/coder/websocket v1.8.17 // indirect
 	github.com/containerd/errdefs v1.0.0 // indirect
