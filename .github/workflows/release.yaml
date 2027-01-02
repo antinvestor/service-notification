@@ -15,7 +15,7 @@ jobs:
     secrets:
       buf_token: ${{ secrets.BUF_TOKEN }}
 
-  # Merge opl/**/*.opl.ts into identity-authorization-keto namespaces.ts (Cloud Run Keto).
+  # Merge opl/**/*.opl.ts into identity-authorization-keto namespaces.ts.
   opl-push:
     permissions:
       contents: read
